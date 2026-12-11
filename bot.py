@@ -1,0 +1,534 @@
+"""
+Личный AI-ассистент в Telegram.
+Задачи, напоминания (в т.ч. повторяющиеся), долговременная память, голосовые сообщения.
+Мозг — Claude (Anthropic API). Голос — Whisper (OpenAI API, необязательно).
+"""
+import os
+import json
+import sqlite3
+import logging
+import datetime as dt
+import calendar
+from zoneinfo import ZoneInfo
+
+from anthropic import AsyncAnthropic
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+    ContextTypes, filters,
+)
+
+# ---------- Настройки ----------
+TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
+ANTHROPIC_API_KEY = os.environ["ANTHROPIC_API_KEY"]
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")          # для голосовых, необязательно
+OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)             # ваш Telegram ID
+MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
+TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Tashkent"))
+DB_PATH = os.environ.get("DB_PATH", "assistant.db")
+BRIEF_HOUR = int(os.environ.get("BRIEF_HOUR", "8"))               # утренняя сводка, 0 = выкл
+HISTORY_LIMIT = 20
+TIME_FMT = "%Y-%m-%d %H:%M"
+WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("assistant")
+
+claude = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
+openai_client = None
+if OPENAI_API_KEY:
+    from openai import AsyncOpenAI
+    openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
+
+
+# ---------- База данных ----------
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            text TEXT NOT NULL,
+            remind_at TEXT,
+            repeat TEXT,
+            status TEXT NOT NULL DEFAULT 'open',
+            reminded INTEGER NOT NULL DEFAULT 0,
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS memory (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category TEXT NOT NULL,
+            fact TEXT NOT NULL,
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            ts TEXT NOT NULL
+        );
+        """)
+
+
+def now_local() -> dt.datetime:
+    return dt.datetime.now(TZ).replace(tzinfo=None, second=0, microsecond=0)
+
+
+def now_str() -> str:
+    return now_local().strftime(TIME_FMT)
+
+
+def parse_time(s: str) -> dt.datetime:
+    return dt.datetime.strptime(s.strip(), TIME_FMT)
+
+
+def add_months(d: dt.datetime, n: int) -> dt.datetime:
+    m = d.month - 1 + n
+    y = d.year + m // 12
+    m = m % 12 + 1
+    day = min(d.day, calendar.monthrange(y, m)[1])
+    return d.replace(year=y, month=m, day=day)
+
+
+def next_occurrence(t: dt.datetime, repeat: str) -> dt.datetime:
+    if repeat == "daily":
+        return t + dt.timedelta(days=1)
+    if repeat == "weekdays":
+        t += dt.timedelta(days=1)
+        while t.weekday() >= 5:
+            t += dt.timedelta(days=1)
+        return t
+    if repeat == "weekly":
+        return t + dt.timedelta(weeks=1)
+    if repeat == "monthly":
+        return add_months(t, 1)
+    raise ValueError(repeat)
+
+
+# ---------- Инструменты для Claude ----------
+TOOLS = [
+    {
+        "name": "add_task",
+        "description": "Создать задачу. Если пользователь назвал время — укажи remind_at, бот напомнит в это время.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Суть задачи, коротко и понятно"},
+                "remind_at": {"type": "string", "description": "Когда напомнить, формат 'YYYY-MM-DD HH:MM' по местному времени"},
+                "repeat": {"type": "string", "enum": ["none", "daily", "weekdays", "weekly", "monthly"]},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "list_tasks",
+        "description": "Показать задачи. status: open (по умолчанию), done или all. date: 'YYYY-MM-DD' — только задачи на этот день.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["open", "done", "all"]},
+                "date": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "update_task",
+        "description": "Изменить текст, время напоминания или повтор задачи по её id.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "text": {"type": "string"},
+                "remind_at": {"type": "string", "description": "'YYYY-MM-DD HH:MM' или пустая строка, чтобы убрать"},
+                "repeat": {"type": "string", "enum": ["none", "daily", "weekdays", "weekly", "monthly"]},
+            },
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "complete_task",
+        "description": "Отметить задачу выполненной.",
+        "input_schema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+    },
+    {
+        "name": "delete_task",
+        "description": "Удалить задачу полностью.",
+        "input_schema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+    },
+    {
+        "name": "remember",
+        "description": ("Сохранить в долговременную память важный факт о пользователе, его бизнесе, людях, "
+                        "направлениях, предпочтениях. Используй, когда пользователь учит тебя или сообщает что-то, "
+                        "что пригодится в будущем."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "description": "Направление: бизнес, семья, здоровье, финансы, люди, предпочтения, проекты и т.п."},
+                "fact": {"type": "string"},
+            },
+            "required": ["category", "fact"],
+        },
+    },
+    {
+        "name": "forget",
+        "description": "Удалить факт из памяти по его id.",
+        "input_schema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+    },
+]
+
+
+def task_row(r) -> dict:
+    return {"id": r["id"], "text": r["text"], "remind_at": r["remind_at"],
+            "repeat": r["repeat"], "status": r["status"]}
+
+
+def run_tool(name: str, a: dict) -> dict:
+    try:
+        with db() as c:
+            if name == "add_task":
+                remind = a.get("remind_at") or None
+                if remind:
+                    remind = parse_time(remind).strftime(TIME_FMT)
+                repeat = a.get("repeat")
+                repeat = None if repeat in (None, "none") else repeat
+                if repeat and not remind:
+                    return {"error": "Для повторяющейся задачи нужно время remind_at"}
+                cur = c.execute(
+                    "INSERT INTO tasks(text, remind_at, repeat, created) VALUES (?,?,?,?)",
+                    (a["text"], remind, repeat, now_str()))
+                return {"ok": True, "id": cur.lastrowid, "remind_at": remind, "repeat": repeat}
+
+            if name == "list_tasks":
+                status = a.get("status", "open")
+                q, p = "SELECT * FROM tasks", []
+                conds = []
+                if status != "all":
+                    conds.append("status=?"); p.append(status)
+                if a.get("date"):
+                    conds.append("remind_at LIKE ?"); p.append(a["date"] + "%")
+                if conds:
+                    q += " WHERE " + " AND ".join(conds)
+                q += " ORDER BY remind_at IS NULL, remind_at, id LIMIT 100"
+                return {"tasks": [task_row(r) for r in c.execute(q, p)]}
+
+            if name == "update_task":
+                r = c.execute("SELECT * FROM tasks WHERE id=?", (a["id"],)).fetchone()
+                if not r:
+                    return {"error": "Задача не найдена"}
+                text = a.get("text") or r["text"]
+                remind = r["remind_at"]
+                reminded = r["reminded"]
+                if "remind_at" in a:
+                    remind = parse_time(a["remind_at"]).strftime(TIME_FMT) if a["remind_at"] else None
+                    reminded = 0
+                repeat = r["repeat"]
+                if "repeat" in a:
+                    repeat = None if a["repeat"] == "none" else a["repeat"]
+                c.execute("UPDATE tasks SET text=?, remind_at=?, repeat=?, reminded=? WHERE id=?",
+                          (text, remind, repeat, reminded, a["id"]))
+                return {"ok": True}
+
+            if name == "complete_task":
+                n = c.execute("UPDATE tasks SET status='done' WHERE id=?", (a["id"],)).rowcount
+                return {"ok": bool(n)}
+
+            if name == "delete_task":
+                n = c.execute("DELETE FROM tasks WHERE id=?", (a["id"],)).rowcount
+                return {"ok": bool(n)}
+
+            if name == "remember":
+                cur = c.execute("INSERT INTO memory(category, fact, created) VALUES (?,?,?)",
+                                (a["category"].strip().lower(), a["fact"], now_str()))
+                return {"ok": True, "id": cur.lastrowid}
+
+            if name == "forget":
+                n = c.execute("DELETE FROM memory WHERE id=?", (a["id"],)).rowcount
+                return {"ok": bool(n)}
+
+        return {"error": f"Неизвестный инструмент {name}"}
+    except ValueError:
+        return {"error": "Неверный формат времени, нужно 'YYYY-MM-DD HH:MM'"}
+    except Exception as e:
+        log.exception("tool error")
+        return {"error": str(e)}
+
+
+# ---------- Промпт и диалог ----------
+def build_system() -> str:
+    n = now_local()
+    with db() as c:
+        facts = c.execute("SELECT id, category, fact FROM memory ORDER BY category, id LIMIT 300").fetchall()
+        tasks = c.execute("SELECT * FROM tasks WHERE status='open' "
+                          "ORDER BY remind_at IS NULL, remind_at LIMIT 40").fetchall()
+    mem = "\n".join(f"[{f['id']}] ({f['category']}) {f['fact']}" for f in facts) or "пока пусто"
+    tl = "\n".join(
+        f"#{t['id']} {t['text']}" + (f" — {t['remind_at']}" if t['remind_at'] else "")
+        + (f" (повтор: {t['repeat']})" if t['repeat'] else "")
+        for t in tasks) or "нет"
+    return f"""Ты — личный AI-ассистент владельца. Общайся по-русски (если он пишет по-узбекски — отвечай по-узбекски).
+Стиль: коротко, по делу, дружелюбно, без воды. Ты в Telegram, поэтому без длинных простыней.
+
+Сейчас: {n.strftime(TIME_FMT)}, {WEEKDAYS[n.weekday()]} (часовой пояс {TZ.key}).
+
+Твои обязанности:
+1. Принимать задачи и идеи. Если есть время («завтра в 10», «через 2 часа», «в пятницу утром») — сразу создавай задачу с remind_at. «Утром» = 09:00, «днём» = 14:00, «вечером» = 19:00, если не сказано иное. Если времени нет — создай задачу без напоминания и одной фразой спроси, напомнить ли.
+2. Повторяющиеся дела («каждый день», «по будням», «каждый месяц 5-го») — используй repeat.
+3. Учиться: когда хозяин рассказывает о себе, бизнесе, людях, целях, правилах — сохраняй через remember. Не дублируй то, что уже есть в памяти.
+4. Помогать думать: планировать, расписывать идеи по шагам, давать советы с учётом памяти.
+5. После действия подтверждай одной строкой: что записал и когда напомнишь.
+
+Долговременная память (id, направление, факт):
+{mem}
+
+Открытые задачи:
+{tl}
+"""
+
+
+def load_history() -> list:
+    with db() as c:
+        rows = c.execute("SELECT role, content FROM history ORDER BY id DESC LIMIT ?",
+                         (HISTORY_LIMIT,)).fetchall()
+    msgs = [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+    while msgs and msgs[0]["role"] != "user":
+        msgs.pop(0)
+    return msgs
+
+
+def save_history(role: str, content: str):
+    with db() as c:
+        c.execute("INSERT INTO history(role, content, ts) VALUES (?,?,?)", (role, content, now_str()))
+        c.execute("DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT 200)")
+
+
+async def ask_claude(user_text: str) -> str:
+    messages = load_history() + [{"role": "user", "content": user_text}]
+    text = ""
+    for _ in range(8):
+        resp = await claude.messages.create(
+            model=MODEL, max_tokens=1500, system=build_system(),
+            tools=TOOLS, messages=messages)
+        blocks = []
+        results = []
+        for b in resp.content:
+            if b.type == "text":
+                blocks.append({"type": "text", "text": b.text})
+            elif b.type == "tool_use":
+                blocks.append({"type": "tool_use", "id": b.id, "name": b.name, "input": b.input})
+                out = run_tool(b.name, b.input)
+                log.info("tool %s %s -> %s", b.name, b.input, out)
+                results.append({"type": "tool_result", "tool_use_id": b.id,
+                                "content": json.dumps(out, ensure_ascii=False)})
+        if resp.stop_reason == "tool_use" and results:
+            messages.append({"role": "assistant", "content": blocks})
+            messages.append({"role": "user", "content": results})
+            continue
+        text = "".join(b["text"] for b in blocks if b["type"] == "text").strip()
+        break
+    text = text or "Готово."
+    save_history("user", user_text)
+    save_history("assistant", text)
+    return text
+
+
+# ---------- Telegram ----------
+def is_owner(update: Update) -> bool:
+    return OWNER_ID and update.effective_user and update.effective_user.id == OWNER_ID
+
+
+async def send_long(update: Update, text: str):
+    for i in range(0, len(text), 4000):
+        await update.effective_message.reply_text(text[i:i + 4000])
+
+
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not OWNER_ID:
+        await update.message.reply_text(
+            f"Ваш Telegram ID: {uid}\nВпишите его в OWNER_ID и перезапустите бота.")
+        return
+    if not is_owner(update):
+        return
+    await update.message.reply_text(
+        "Я ваш ассистент 👋\n\n"
+        "Пишите или говорите голосом что угодно:\n"
+        "• «Завтра в 10 позвонить клиенту»\n"
+        "• «Каждый понедельник в 9 планёрка»\n"
+        "• «Запомни: мой партнёр отвечает за продажи»\n"
+        "• «Что у меня на сегодня?»\n\n"
+        "Команды: /tasks — задачи, /memory — что я о вас знаю")
+
+
+async def cmd_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    with db() as c:
+        rows = c.execute("SELECT * FROM tasks WHERE status='open' "
+                         "ORDER BY remind_at IS NULL, remind_at LIMIT 50").fetchall()
+    if not rows:
+        await update.message.reply_text("Открытых задач нет ✨")
+        return
+    lines = [f"#{r['id']} {r['text']}" + (f"\n    ⏰ {r['remind_at']}" if r['remind_at'] else "")
+             + (" 🔁" if r['repeat'] else "") for r in rows]
+    await send_long(update, "📋 Задачи:\n\n" + "\n".join(lines))
+
+
+async def cmd_memory(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    with db() as c:
+        rows = c.execute("SELECT * FROM memory ORDER BY category, id").fetchall()
+    if not rows:
+        await update.message.reply_text("Память пока пустая. Расскажите мне о себе и своих делах.")
+        return
+    out, cat = [], None
+    for r in rows:
+        if r["category"] != cat:
+            cat = r["category"]
+            out.append(f"\n📂 {cat}")
+        out.append(f"[{r['id']}] {r['fact']}")
+    await send_long(update, "🧠 Что я знаю:" + "\n".join(out))
+
+
+async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    await ctx.bot.send_chat_action(update.effective_chat.id, "typing")
+    try:
+        reply = await ask_claude(update.message.text)
+    except Exception as e:
+        log.exception("claude error")
+        reply = f"⚠️ Ошибка: {e}"
+    await send_long(update, reply)
+
+
+async def handle_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    if not openai_client:
+        await update.message.reply_text("Голосовые не настроены (нужен OPENAI_API_KEY). Пока пишите текстом.")
+        return
+    await ctx.bot.send_chat_action(update.effective_chat.id, "typing")
+    try:
+        media = update.message.voice or update.message.audio
+        f = await media.get_file()
+        data = bytes(await f.download_as_bytearray())
+        tr = await openai_client.audio.transcriptions.create(model="whisper-1", file=("voice.ogg", data))
+        text = tr.text.strip()
+        await update.message.reply_text(f"🎙 {text}")
+        reply = await ask_claude(text)
+    except Exception as e:
+        log.exception("voice error")
+        reply = f"⚠️ Ошибка: {e}"
+    await send_long(update, reply)
+
+
+def reminder_keyboard(task_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Сделано", callback_data=f"done:{task_id}"),
+        InlineKeyboardButton("⏰ +1 час", callback_data=f"snooze:{task_id}"),
+        InlineKeyboardButton("🌅 Завтра", callback_data=f"tomorrow:{task_id}"),
+    ]])
+
+
+async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_owner(update):
+        await q.answer()
+        return
+    action, tid = q.data.split(":")
+    tid = int(tid)
+    with db() as c:
+        r = c.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+        if not r:
+            await q.answer("Задача не найдена")
+            return
+        if action == "done":
+            if r["repeat"]:
+                note = "✅ Отмечено. Повторю в следующий раз."
+            else:
+                c.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
+                note = "✅ Выполнено"
+        else:
+            if action == "snooze":
+                t = now_local() + dt.timedelta(hours=1)
+            else:
+                t = (now_local() + dt.timedelta(days=1)).replace(hour=9, minute=0)
+            if r["repeat"]:
+                # для повторяющейся — создаём разовую копию, чтобы не сбить расписание
+                c.execute("INSERT INTO tasks(text, remind_at, created) VALUES (?,?,?)",
+                          (r["text"], t.strftime(TIME_FMT), now_str()))
+            else:
+                c.execute("UPDATE tasks SET remind_at=?, reminded=0 WHERE id=?", (t.strftime(TIME_FMT), tid))
+            note = f"⏰ Напомню {t.strftime('%d.%m в %H:%M')}"
+    await q.answer()
+    await q.edit_message_text(f"{q.message.text}\n\n{note}")
+
+
+async def check_reminders(ctx: ContextTypes.DEFAULT_TYPE):
+    if not OWNER_ID:
+        return
+    current = now_str()
+    with db() as c:
+        due = c.execute("SELECT * FROM tasks WHERE status='open' AND reminded=0 "
+                        "AND remind_at IS NOT NULL AND remind_at<=?", (current,)).fetchall()
+        for r in due:
+            try:
+                await ctx.bot.send_message(OWNER_ID, f"⏰ Напоминание:\n{r['text']}",
+                                           reply_markup=reminder_keyboard(r["id"]))
+            except Exception:
+                log.exception("send reminder failed")
+                continue
+            if r["repeat"]:
+                nxt = parse_time(r["remind_at"])
+                while nxt.strftime(TIME_FMT) <= current:
+                    nxt = next_occurrence(nxt, r["repeat"])
+                c.execute("UPDATE tasks SET remind_at=? WHERE id=?", (nxt.strftime(TIME_FMT), r["id"]))
+            else:
+                c.execute("UPDATE tasks SET reminded=1 WHERE id=?", (r["id"],))
+
+
+async def morning_brief(ctx: ContextTypes.DEFAULT_TYPE):
+    if not OWNER_ID:
+        return
+    today = now_local().strftime("%Y-%m-%d")
+    with db() as c:
+        todays = c.execute("SELECT * FROM tasks WHERE status='open' AND remind_at LIKE ? "
+                           "ORDER BY remind_at", (today + "%",)).fetchall()
+        overdue = c.execute("SELECT * FROM tasks WHERE status='open' AND reminded=1 "
+                            "AND remind_at < ?", (today,)).fetchall()
+        undated = c.execute("SELECT COUNT(*) FROM tasks WHERE status='open' AND remind_at IS NULL").fetchone()[0]
+    parts = ["☀️ Доброе утро! План на сегодня:"]
+    parts += [f"• {r['remind_at'][11:]} — {r['text']}" for r in todays] or ["• встреч и напоминаний нет"]
+    if overdue:
+        parts.append("\n⚠️ Не закрыто с прошлых дней:")
+        parts += [f"• #{r['id']} {r['text']}" for r in overdue]
+    if undated:
+        parts.append(f"\n📋 Ещё задач без срока: {undated} (/tasks)")
+    await ctx.bot.send_message(OWNER_ID, "\n".join(parts))
+
+
+def main():
+    init_db()
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("tasks", cmd_tasks))
+    app.add_handler(CommandHandler("memory", cmd_memory))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.job_queue.run_repeating(check_reminders, interval=30, first=5)
+    if BRIEF_HOUR:
+        app.job_queue.run_daily(morning_brief, time=dt.time(BRIEF_HOUR, 0, tzinfo=TZ))
+    log.info("Бот запущен. Модель: %s", MODEL)
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
