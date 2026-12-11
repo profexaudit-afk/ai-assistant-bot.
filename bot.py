@@ -4,6 +4,7 @@
 Мозг — Claude (Anthropic API). Голос — Whisper (OpenAI API, необязательно).
 """
 import os
+import asyncio
 import json
 import sqlite3
 import logging
@@ -89,6 +90,11 @@ def init_db():
             created TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS library_docs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL, source TEXT, kind TEXT, chars INTEGER, added TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS library_chunks USING fts5(doc_id UNINDEXED, idx UNINDEXED, text);
         CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             role TEXT NOT NULL,
@@ -207,6 +213,46 @@ TOOLS = [
         "description": "Удалить задачу полностью.",
         "input_schema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
     },
+    {"type": "web_search_20250305", "name": "web_search", "max_uses": 5},
+    {"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 5, "max_content_tokens": 20000},
+    {
+        "name": "study_url",
+        "description": ("Изучить страницу или файл по ссылке и сохранить ПОЛНЫЙ текст в библиотеку, чтобы потом "
+                        "отвечать по нему. Подходит для статей, законов, документов, PDF и книг в открытом доступе "
+                        "(общественное достояние, официальные бесплатные публикации). Не используй для пиратских копий."),
+        "input_schema": {"type": "object", "properties": {
+            "url": {"type": "string"}, "title": {"type": "string", "description": "Название для библиотеки"}},
+            "required": ["url", "title"]},
+    },
+    {
+        "name": "save_notes",
+        "description": ("Сохранить в библиотеку собственный конспект/знания: например, изученные по нескольким источникам "
+                        "ключевые идеи книги, выводы, цитаты (короткие), структуру. Пиши подробно — потом по этому будешь отвечать."),
+        "input_schema": {"type": "object", "properties": {
+            "title": {"type": "string"}, "text": {"type": "string"}, "sources": {"type": "string"}},
+            "required": ["title", "text"]},
+    },
+    {
+        "name": "search_library",
+        "description": "Найти в библиотеке (книги, статьи, конспекты) фрагменты по теме вопроса. ВСЕГДА используй перед ответом на вопрос по изученным материалам.",
+        "input_schema": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Ключевые слова вопроса"},
+            "doc_id": {"type": "integer", "description": "Искать только в одном документе (необязательно)"}},
+            "required": ["query"]},
+    },
+    {
+        "name": "read_library",
+        "description": "Прочитать документ из библиотеки подряд по частям (для пересказа, конспекта, разбора глав).",
+        "input_schema": {"type": "object", "properties": {
+            "doc_id": {"type": "integer"}, "part": {"type": "integer", "description": "С какой части начать (с 1)"},
+            "count": {"type": "integer", "description": "Сколько частей (до 5)"}},
+            "required": ["doc_id"]},
+    },
+    {
+        "name": "delete_from_library",
+        "description": "Удалить документ из библиотеки по id.",
+        "input_schema": {"type": "object", "properties": {"doc_id": {"type": "integer"}}, "required": ["doc_id"]},
+    },
     {
         "name": "delegate_to_claude",
         "description": ("Передать задачу большому Claude (ассистенту владельца в claude.ai), который умеет "
@@ -243,6 +289,134 @@ TOOLS = [
         "input_schema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
     },
 ]
+
+
+# ---------- Библиотека знаний (книги, статьи, заметки) ----------
+CHUNK = 1800
+
+
+def chunk_text(text: str) -> list:
+    import re
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    paras, chunks, cur = text.split("\n\n"), [], ""
+    for para in paras:
+        while len(para) > CHUNK:
+            if cur:
+                chunks.append(cur); cur = ""
+            chunks.append(para[:CHUNK]); para = para[CHUNK:]
+        if len(cur) + len(para) + 2 > CHUNK and cur:
+            chunks.append(cur); cur = ""
+        cur = (cur + "\n\n" + para) if cur else para
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def library_add(title: str, text: str, source: str = "", kind: str = "text") -> dict:
+    text = (text or "").strip()
+    if len(text) < 50:
+        return {"error": "Слишком мало текста, чтобы сохранить"}
+    chunks = chunk_text(text)
+    with db() as c:
+        cur = c.execute("INSERT INTO library_docs(title, source, kind, chars, added) VALUES (?,?,?,?,?)",
+                        (title.strip()[:200], source[:500], kind, len(text), now_str()))
+        doc_id = cur.lastrowid
+        c.executemany("INSERT INTO library_chunks(doc_id, idx, text) VALUES (?,?,?)",
+                      [(doc_id, i, ch) for i, ch in enumerate(chunks)])
+    return {"ok": True, "doc_id": doc_id, "title": title, "chunks": len(chunks), "chars": len(text)}
+
+
+def library_search(query: str, doc_id=None, limit: int = 6) -> dict:
+    import re
+    words = [w for w in re.findall(r"\w+", query.lower()) if len(w) > 2][:12]
+    if not words:
+        return {"results": []}
+    # грубый «стемминг»: обрезаем окончания, ищем по префиксу — работает и для русского, и для узбекского
+    terms = " OR ".join(f'"{w[:max(4, len(w) - 2)]}"*' for w in words)
+    sql = ("SELECT c.doc_id, c.idx, c.text, d.title FROM library_chunks c JOIN library_docs d ON d.id = c.doc_id "
+           "WHERE library_chunks MATCH ?")
+    params = [terms]
+    if doc_id:
+        sql += " AND c.doc_id = ?"; params.append(int(doc_id))
+    sql += " ORDER BY bm25(library_chunks) LIMIT ?"; params.append(int(limit))
+    with db() as c:
+        rows = c.execute(sql, params).fetchall()
+    return {"results": [{"doc_id": r["doc_id"], "book": r["title"], "part": r["idx"] + 1, "text": r["text"]} for r in rows]}
+
+
+def library_list() -> list:
+    with db() as c:
+        return [dict(r) for r in c.execute("SELECT id, title, kind, chars, added FROM library_docs ORDER BY id")]
+
+
+def library_read(doc_id: int, part: int = 1, count: int = 3) -> dict:
+    with db() as c:
+        d = c.execute("SELECT * FROM library_docs WHERE id=?", (doc_id,)).fetchone()
+        if not d:
+            return {"error": "Нет такого документа"}
+        total = c.execute("SELECT COUNT(*) FROM library_chunks WHERE doc_id=?", (doc_id,)).fetchone()[0]
+        rows = c.execute("SELECT idx, text FROM library_chunks WHERE doc_id=? AND idx>=? AND idx<? ORDER BY idx",
+                         (doc_id, part - 1, part - 1 + count)).fetchall()
+    return {"title": d["title"], "total_parts": total, "parts": [{"part": r["idx"] + 1, "text": r["text"]} for r in rows]}
+
+
+def library_delete(doc_id: int) -> dict:
+    with db() as c:
+        c.execute("DELETE FROM library_chunks WHERE doc_id=?", (doc_id,))
+        n = c.execute("DELETE FROM library_docs WHERE id=?", (doc_id,)).rowcount
+    return {"ok": bool(n)}
+
+
+def extract_text(data: bytes, filename: str) -> str:
+    import io
+    name = (filename or "").lower()
+    if name.endswith(".pdf") or data[:4] == b"%PDF":
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(data))
+        return "\n\n".join((pg.extract_text() or "") for pg in reader.pages)
+    if name.endswith(".epub"):
+        from ebooklib import epub, ITEM_DOCUMENT
+        from bs4 import BeautifulSoup
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".epub") as f:
+            f.write(data); f.flush()
+            book = epub.read_epub(f.name)
+        return "\n\n".join(BeautifulSoup(it.get_content(), "html.parser").get_text("\n")
+                             for it in book.get_items_of_type(ITEM_DOCUMENT))
+    if name.endswith(".docx"):
+        import docx
+        d = docx.Document(io.BytesIO(data))
+        return "\n\n".join(p.text for p in d.paragraphs)
+    if name.endswith((".html", ".htm")):
+        from bs4 import BeautifulSoup
+        return BeautifulSoup(data, "html.parser").get_text("\n")
+    for enc in ("utf-8", "cp1251", "latin-1"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return ""
+
+
+def fetch_url_text(url: str) -> tuple:
+    """Скачать страницу/файл и вернуть (заголовок, текст)."""
+    import httpx
+    from bs4 import BeautifulSoup
+    r = httpx.get(url, timeout=40, follow_redirects=True,
+                  headers={"User-Agent": "Mozilla/5.0 (assistant-bot; personal study)"})
+    r.raise_for_status()
+    ctype = r.headers.get("content-type", "")
+    if "pdf" in ctype or url.lower().endswith(".pdf"):
+        return url.rsplit("/", 1)[-1], extract_text(r.content, "file.pdf")
+    if "html" in ctype or "<html" in r.text[:500].lower():
+        soup = BeautifulSoup(r.text, "html.parser")
+        for t in soup(["script", "style", "nav", "header", "footer", "aside", "form"]):
+            t.decompose()
+        title = (soup.title.string.strip() if soup.title and soup.title.string else url)
+        main = soup.find("article") or soup.find("main") or soup.body or soup
+        return title, main.get_text("\n")
+    return url.rsplit("/", 1)[-1], extract_text(r.content, url)
 
 
 # ---------- Очередь задач для Claude (GitHub Issues) ----------
@@ -327,6 +501,20 @@ def run_tool(name: str, a: dict) -> dict:
                 n = c.execute("DELETE FROM tasks WHERE id=?", (a["id"],)).rowcount
                 return {"ok": bool(n)}
 
+            if name == "study_url":
+                try:
+                    title, text = fetch_url_text(a["url"])
+                except Exception as e:
+                    return {"error": f"Не удалось открыть ссылку: {e}"}
+                return library_add(a.get("title") or title, text, a["url"], "url")
+            if name == "save_notes":
+                return library_add(a["title"], a["text"], a.get("sources", ""), "notes")
+            if name == "search_library":
+                return library_search(a["query"], a.get("doc_id"))
+            if name == "read_library":
+                return library_read(int(a["doc_id"]), int(a.get("part", 1)), min(int(a.get("count", 3)), 5))
+            if name == "delete_from_library":
+                return library_delete(int(a["doc_id"]))
             if name == "delegate_to_claude":
                 return create_claude_task(a["title"], a["details"])
 
@@ -355,6 +543,7 @@ def build_system() -> str:
         tasks = c.execute("SELECT * FROM tasks WHERE status='open' "
                           "ORDER BY remind_at IS NULL, remind_at LIMIT 40").fetchall()
     mem = "\n".join(f"[{f['id']}] ({f['category']}) {f['fact']}" for f in facts) or "пока пусто"
+    lib = "\n".join(f"{d['id']} — {d['title']}" for d in library_list()) or "пока пусто"
     tl = "\n".join(
         f"#{t['id']} {t['text']}" + (f" — {t['remind_at']}" if t['remind_at'] else "")
         + (f" (повтор: {t['repeat']})" if t['repeat'] else "")
@@ -378,6 +567,14 @@ def build_system() -> str:
 - Реальное состояние задач — это список «Открытые задачи» ниже, он всегда актуален. Верь ему.
 - Строки «[Служебно — действия…]» в истории — это журнал твоих прошлых действий; пользователю их не показывай и не цитируй.
 - Ты УМЕЕШЬ отвечать голосом: на голосовые сообщения бот автоматически озвучивает твой ответ женским голосом, а если в текстовом сообщении просят ответить голосом — тоже. Никогда не говори, что не можешь ответить голосом.
+
+Библиотека (изученные книги и материалы, id — название):
+{lib}
+
+Обучение и книги:
+- У тебя есть поиск в интернете (web_search) и чтение страниц (web_fetch). Пользуйся ими для актуальных вопросов (законы, налоги, курсы, новости) и когда просят что-то найти.
+- «Найди книгу X и изучи»: найди её в интернете. Если полный текст законно доступен бесплатно (общественное достояние, официальная бесплатная публикация) — study_url. Если книга защищена авторским правом — не ищи пиратские копии: изучи 3–5 хороших источников о ней (описание издателя, обзоры, разборы ключевых идей) и сохрани подробный конспект через save_notes; затем скажи, что для полного изучения Мухаммад может прислать файл книги (PDF/EPUB), который у него есть, — ты прочитаешь её целиком.
+- На вопросы по изученному: сначала search_library, отвечай по найденным фрагментам и указывай книгу; если в библиотеке нет ответа — так и скажи.
 
 Долговременная память (id, направление, факт):
 {mem}
@@ -403,31 +600,51 @@ def save_history(role: str, content: str):
         c.execute("DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT 200)")
 
 
+_server_tools_ok = True
+
+
+async def call_claude(messages):
+    """Вызов Claude; если веб-инструменты недоступны в API — работаем без них, а не падаем."""
+    global _server_tools_ok
+    import anthropic as _a
+    tools = TOOLS if _server_tools_ok else [t for t in TOOLS if "input_schema" in t]
+    try:
+        return await claude.messages.create(model=MODEL, max_tokens=3000, system=build_system(),
+                                            tools=tools, messages=messages)
+    except _a.BadRequestError as e:
+        if _server_tools_ok and ("web_" in str(e) or "tool" in str(e).lower()):
+            log.warning("Веб-инструменты отключены: %s", e)
+            _server_tools_ok = False
+            return await call_claude(messages)
+        raise
+
+
 async def ask_claude(user_text: str) -> str:
     messages = load_history() + [{"role": "user", "content": user_text}]
     text = ""
     actions = []
-    for _ in range(8):
-        resp = await claude.messages.create(
-            model=MODEL, max_tokens=1500, system=build_system(),
-            tools=TOOLS, messages=messages)
-        blocks = []
+    for _ in range(12):
+        resp = await call_claude(messages)
         results = []
         for b in resp.content:
-            if b.type == "text":
-                blocks.append({"type": "text", "text": b.text})
-            elif b.type == "tool_use":
-                blocks.append({"type": "tool_use", "id": b.id, "name": b.name, "input": b.input})
-                out = run_tool(b.name, b.input)
-                log.info("tool %s %s -> %s", b.name, b.input, out)
-                actions.append(f"{b.name}({json.dumps(b.input, ensure_ascii=False)}) -> {json.dumps(out, ensure_ascii=False)}")
+            if b.type == "tool_use":
+                out = await asyncio.to_thread(run_tool, b.name, b.input)
+                log.info("tool %s -> %s", b.name, str(out)[:300])
+                short_in = {k: (v[:80] + "…" if isinstance(v, str) and len(v) > 80 else v) for k, v in b.input.items()}
+                short_out = {k: v for k, v in out.items() if k != "results"} if isinstance(out, dict) else out
+                actions.append(f"{b.name}({json.dumps(short_in, ensure_ascii=False)}) -> {json.dumps(short_out, ensure_ascii=False)[:300]}")
                 results.append({"type": "tool_result", "tool_use_id": b.id,
-                                "content": json.dumps(out, ensure_ascii=False)})
+                                "content": json.dumps(out, ensure_ascii=False)[:60000]})
+            elif b.type == "server_tool_use":
+                actions.append(f"{b.name}({json.dumps(b.input, ensure_ascii=False)[:120]})")
+        if resp.stop_reason == "pause_turn":
+            messages.append({"role": "assistant", "content": resp.content})
+            continue
         if resp.stop_reason == "tool_use" and results:
-            messages.append({"role": "assistant", "content": blocks})
+            messages.append({"role": "assistant", "content": resp.content})
             messages.append({"role": "user", "content": results})
             continue
-        text = "".join(b["text"] for b in blocks if b["type"] == "text").strip()
+        text = "".join(b.text for b in resp.content if b.type == "text").strip()
         break
     text = text or "Готово."
     save_history("user", user_text)
@@ -464,7 +681,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "• «Каждый понедельник в 9 планёрка»\n"
         "• «Запомни: мой партнёр отвечает за продажи»\n"
         "• «Что у меня на сегодня?»\n\n"
-        "Команды: /tasks — задачи, /memory — что я о вас знаю, /clear — очистить историю диалога, /voice — выбрать голос, /claude — задачи у Claude")
+        "Команды: /tasks — задачи, /memory — что я о вас знаю, /clear — очистить историю диалога, /voice — выбрать голос, /claude — задачи у Claude, /library — библиотека книг")
 
 
 async def cmd_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -591,6 +808,49 @@ async def send_voice_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
         await update.effective_message.reply_voice(voice=resp.content)
     except Exception:
         log.exception("tts error")
+
+
+async def handle_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    doc = update.message.document
+    name = doc.file_name or "файл"
+    if not name.lower().endswith((".pdf", ".epub", ".docx", ".txt", ".md", ".html", ".htm")):
+        await update.message.reply_text("Я умею читать PDF, EPUB, DOCX и TXT. Пришлите книгу в одном из этих форматов.")
+        return
+    if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+        await update.message.reply_text("Файл больше 20 МБ — Telegram не даёт ботам скачивать такие. Пришлите сжатую версию или по частям.")
+        return
+    await update.message.reply_text(f"📖 Читаю «{name}»…")
+    try:
+        f = await doc.get_file()
+        data = bytes(await f.download_as_bytearray())
+        text = await asyncio.to_thread(extract_text, data, name)
+    except Exception as e:
+        log.exception("document")
+        await update.message.reply_text(f"⚠️ Не удалось прочитать файл: {e}")
+        return
+    if len(text.strip()) < 200:
+        await update.message.reply_text("В файле почти нет текста (возможно, это скан без распознавания). Пришлите текстовую версию.")
+        return
+    title = (update.message.caption or name.rsplit(".", 1)[0]).strip()
+    res = await asyncio.to_thread(library_add, title, text, f"файл {name}", "file")
+    pages = res.get("chars", 0) // 1800
+    await update.message.reply_text(
+        f"✅ Изучила «{title}»: около {pages} страниц, сохранила в библиотеку (№{res.get('doc_id')}).\n"
+        "Задавайте любые вопросы по книге, попросите пересказ главы или конспект. Список книг: /library")
+
+
+async def cmd_library(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    docs = library_list()
+    if not docs:
+        await update.message.reply_text("Библиотека пока пустая. Пришлите книгу файлом (PDF/EPUB/DOCX/TXT) или попросите: «Найди и изучи книгу …»")
+        return
+    kinds = {"file": "📘", "url": "🌐", "notes": "📝"}
+    lines = [f"{kinds.get(d['kind'], '📄')} {d['id']}. {d['title']} (~{d['chars'] // 1800} стр.)" for d in docs]
+    await update.message.reply_text("📚 Библиотека:\n\n" + "\n".join(lines))
 
 
 def reminder_keyboard(task_id: int) -> InlineKeyboardMarkup:
@@ -778,6 +1038,8 @@ def main():
     app.add_handler(CommandHandler("voice", cmd_voice))
     app.add_handler(CommandHandler("claude", cmd_claude))
     app.add_handler(CommandHandler("github", cmd_github))
+    app.add_handler(CommandHandler("library", cmd_library))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
