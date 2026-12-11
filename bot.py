@@ -135,6 +135,15 @@ def set_setting(key: str, value: str):
         c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (key, value))
 
 
+def migrate_db():
+    with db() as c:
+        for col in ("kind TEXT DEFAULT 'text'", "media_path TEXT"):
+            try:
+                c.execute(f"ALTER TABLE outbox ADD COLUMN {col}")
+            except sqlite3.OperationalError:
+                pass
+
+
 def now_local() -> dt.datetime:
     return dt.datetime.now(TZ).replace(tzinfo=None, second=0, microsecond=0)
 
@@ -272,7 +281,10 @@ TOOLS = [
                         "Пиши текст от первого лица Мухаммада, вежливо, на языке, на котором он общается с этим человеком (по умолчанию — как он попросил)."),
         "input_schema": {"type": "object", "properties": {
             "contact_id": {"type": "integer"}, "text": {"type": "string"},
-            "send_at": {"type": "string", "description": "'YYYY-MM-DD HH:MM' по местному времени; пусто — сразу после подтверждения"}},
+            "send_at": {"type": "string", "description": "'YYYY-MM-DD HH:MM' по местному времени; пусто — сразу после подтверждения"},
+            "kind": {"type": "string", "enum": ["text", "tts", "my_voice"],
+                     "description": ("text — обычное сообщение; tts — озвучить text голосом помощницы и отправить голосовым; "
+                                     "my_voice — переслать ПОСЛЕДНЕЕ голосовое, которое Мухаммад записал боту (его собственный голос)")}},
             "required": ["contact_id", "text"]},
     },
     {
@@ -538,7 +550,7 @@ def run_tool(name: str, a: dict) -> dict:
             if name == "delete_from_library":
                 return library_delete(int(a["doc_id"]))
             if name == "send_message":
-                return outbox_create(int(a["contact_id"]), a["text"], a.get("send_at") or "")
+                return outbox_create(int(a["contact_id"]), a.get("text", ""), a.get("send_at") or "", a.get("kind") or "text")
             if name == "delegate_to_claude":
                 return create_claude_task(a["title"], a["details"])
 
@@ -598,6 +610,7 @@ def build_system() -> str:
 
 Сообщения людям от имени Мухаммада:
 - Личный Telegram Мухаммада {tgstate}. Если просят написать кому-то (сейчас или в какое-то время) — find_contact, затем send_message с готовым текстом. Сообщение уйдёт только после его подтверждения кнопкой — так и скажи.
+- Голосом: «отправь голосовым»/«скажи голосом» → kind=tts (озвучка голосом помощницы). «Отправь моё голосовое / эту запись» → kind=my_voice (пересылается последняя запись Мухаммада; если он прислал голосовое, содержание которого и есть сообщение для человека, а сам попросил его отправить — тоже my_voice).
 - Если контакт не найден или найдено несколько — уточни. Если Telegram не подключён — скажи, что нужно один раз выполнить /tglogin.
 
 Обучение и книги:
@@ -760,17 +773,32 @@ async def tg_find_contact(query: str) -> dict:
             "note": "Если найдено несколько — уточни у Мухаммада, кому именно."}
 
 
-def outbox_create(contact_id: int, text: str, send_at: str) -> dict:
+VOICE_DIR = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "voices")
+
+
+def outbox_create(contact_id: int, text: str, send_at: str, kind: str = "text") -> dict:
     peer = get_setting(f"peer:{contact_id}")
     if not peer:
         return {"error": "Сначала найди контакт через find_contact"}
     peer = json.loads(peer)
     when = parse_time(send_at).strftime(TIME_FMT) if send_at else now_str()
+    media = None
+    if kind == "my_voice":
+        last = os.path.join(VOICE_DIR, "last.ogg")
+        if not os.path.exists(last):
+            return {"error": "Нет записанного голосового: пусть Мухаммад сначала запишет голосовое для этого человека"}
+        import shutil, time
+        media = os.path.join(VOICE_DIR, f"out_{int(time.time() * 1000)}.ogg")
+        shutil.copy(last, media)
+        text = text or "(голосовое сообщение Мухаммада)"
+    elif kind == "tts" and not tts_client:
+        return {"error": "Озвучка не подключена (нет OPENAI_API_KEY)"}
     with db() as c:
-        cur = c.execute("INSERT INTO outbox(peer_id, access_hash, peer_name, text, send_at, created) VALUES (?,?,?,?,?,?)",
-                        (contact_id, peer["hash"], peer["name"], text, when, now_str()))
+        cur = c.execute("INSERT INTO outbox(peer_id, access_hash, peer_name, text, send_at, created, kind, media_path) "
+                        "VALUES (?,?,?,?,?,?,?,?)",
+                        (contact_id, peer["hash"], peer["name"], text, when, now_str(), kind, media))
     return {"ok": True, "outbox_id": cur.lastrowid, "status": "ждёт подтверждения Мухаммада кнопкой",
-            "to": peer["name"], "send_at": when}
+            "to": peer["name"], "send_at": when, "kind": kind}
 
 
 def outbox_keyboard(oid: int) -> InlineKeyboardMarkup:
@@ -784,9 +812,15 @@ async def notify_pending_outbox(bot, chat_id: int):
         c.execute("UPDATE outbox SET notified=1 WHERE status='pending' AND notified=0")
     for r in rows:
         when = "сразу" if r["send_at"] <= now_str() else r["send_at"]
+        kind = r["kind"] or "text"
+        title = {"text": "✉️ Сообщение", "tts": "🔊 Голосовое (голос помощницы)", "my_voice": "🎙 Ваше голосовое"}[kind]
+        body = r["text"] if kind != "my_voice" else "(Ваша последняя запись)"
         await bot.send_message(chat_id,
-            f"✉️ Сообщение от Вашего имени\nКому: {r['peer_name']}\nКогда: {when}\n\n{r['text']}",
+            f"{title} от Вашего имени\nКому: {r['peer_name']}\nКогда: {when}\n\n{body}",
             reply_markup=outbox_keyboard(r["id"]))
+        if kind == "my_voice" and r["media_path"] and os.path.exists(r["media_path"]):
+            with open(r["media_path"], "rb") as f:
+                await bot.send_voice(chat_id, f, caption="Эту запись отправлю")
 
 
 async def tg_send_outbox_row(r) -> str:
@@ -794,8 +828,20 @@ async def tg_send_outbox_row(r) -> str:
     if not client:
         return "личный Telegram не подключён"
     from telethon.tl.types import InputPeerUser
+    peer = InputPeerUser(r["peer_id"], r["access_hash"] or 0)
+    kind = (r["kind"] if "kind" in r.keys() else None) or "text"
     try:
-        await client.send_message(InputPeerUser(r["peer_id"], r["access_hash"] or 0), r["text"])
+        if kind == "text":
+            await client.send_message(peer, r["text"])
+        elif kind == "my_voice":
+            await client.send_file(peer, r["media_path"], voice_note=True)
+        elif kind == "tts":
+            resp = await tts_client.audio.speech.create(
+                model=TTS_MODEL, voice=get_setting("voice", TTS_VOICE), input=clean_for_speech(r["text"]),
+                response_format="opus", instructions=VOICE_STYLE)
+            import io
+            buf = io.BytesIO(resp.content); buf.name = "voice.ogg"
+            await client.send_file(peer, buf, voice_note=True)
         return ""
     except Exception as e:
         log.exception("outbox send")
@@ -1048,6 +1094,12 @@ async def handle_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         media = update.message.voice or update.message.audio
         f = await media.get_file()
         data = bytes(await f.download_as_bytearray())
+        try:
+            os.makedirs(VOICE_DIR, exist_ok=True)
+            with open(os.path.join(VOICE_DIR, "last.ogg"), "wb") as vf:
+                vf.write(data)
+        except Exception:
+            log.exception("save voice")
         tr = await openai_client.audio.transcriptions.create(
             model=STT_MODEL, file=("voice.ogg", data),
             prompt="Голосовое сообщение ассистенту: задачи, напоминания, планы. Русский или узбекский язык.")
@@ -1326,6 +1378,7 @@ async def morning_brief(ctx: ContextTypes.DEFAULT_TYPE):
 
 def main():
     init_db()
+    migrate_db()
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
