@@ -94,6 +94,13 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL, source TEXT, kind TEXT, chars INTEGER, added TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            peer_id INTEGER NOT NULL, access_hash INTEGER, peer_name TEXT,
+            text TEXT NOT NULL, send_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending', notified INTEGER NOT NULL DEFAULT 0,
+            created TEXT NOT NULL, error TEXT
+        );
         CREATE VIRTUAL TABLE IF NOT EXISTS library_chunks USING fts5(doc_id UNINDEXED, idx UNINDEXED, text);
         CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -252,6 +259,21 @@ TOOLS = [
         "name": "delete_from_library",
         "description": "Удалить документ из библиотеки по id.",
         "input_schema": {"type": "object", "properties": {"doc_id": {"type": "integer"}}, "required": ["doc_id"]},
+    },
+    {
+        "name": "find_contact",
+        "description": "Найти человека среди контактов и чатов личного Telegram Мухаммада по имени (можно латиницей или кириллицей). Нужен перед send_message.",
+        "input_schema": {"type": "object", "properties": {"query": {"type": "string", "description": "Имя/фамилия/username"}}, "required": ["query"]},
+    },
+    {
+        "name": "send_message",
+        "description": ("Подготовить сообщение от имени Мухаммада (с его личного Telegram) найденному контакту — сейчас или в указанное время. "
+                        "Сообщение НЕ уйдёт, пока Мухаммад не нажмёт «Подтвердить» на карточке, которую бот покажет. "
+                        "Пиши текст от первого лица Мухаммада, вежливо, на языке, на котором он общается с этим человеком (по умолчанию — как он попросил)."),
+        "input_schema": {"type": "object", "properties": {
+            "contact_id": {"type": "integer"}, "text": {"type": "string"},
+            "send_at": {"type": "string", "description": "'YYYY-MM-DD HH:MM' по местному времени; пусто — сразу после подтверждения"}},
+            "required": ["contact_id", "text"]},
     },
     {
         "name": "delegate_to_claude",
@@ -515,6 +537,8 @@ def run_tool(name: str, a: dict) -> dict:
                 return library_read(int(a["doc_id"]), int(a.get("part", 1)), min(int(a.get("count", 3)), 5))
             if name == "delete_from_library":
                 return library_delete(int(a["doc_id"]))
+            if name == "send_message":
+                return outbox_create(int(a["contact_id"]), a["text"], a.get("send_at") or "")
             if name == "delegate_to_claude":
                 return create_claude_task(a["title"], a["details"])
 
@@ -544,6 +568,7 @@ def build_system() -> str:
                           "ORDER BY remind_at IS NULL, remind_at LIMIT 40").fetchall()
     mem = "\n".join(f"[{f['id']}] ({f['category']}) {f['fact']}" for f in facts) or "пока пусто"
     lib = "\n".join(f"{d['id']} — {d['title']}" for d in library_list()) or "пока пусто"
+    tgstate = "подключён" if tg_ready() else "НЕ подключён"
     tl = "\n".join(
         f"#{t['id']} {t['text']}" + (f" — {t['remind_at']}" if t['remind_at'] else "")
         + (f" (повтор: {t['repeat']})" if t['repeat'] else "")
@@ -570,6 +595,10 @@ def build_system() -> str:
 
 Библиотека (изученные книги и материалы, id — название):
 {lib}
+
+Сообщения людям от имени Мухаммада:
+- Личный Telegram Мухаммада {tgstate}. Если просят написать кому-то (сейчас или в какое-то время) — find_contact, затем send_message с готовым текстом. Сообщение уйдёт только после его подтверждения кнопкой — так и скажи.
+- Если контакт не найден или найдено несколько — уточни. Если Telegram не подключён — скажи, что нужно один раз выполнить /tglogin.
 
 Обучение и книги:
 - У тебя есть поиск в интернете (web_search) и чтение страниц (web_fetch). Пользуйся ими для актуальных вопросов (законы, налоги, курсы, новости) и когда просят что-то найти.
@@ -628,7 +657,13 @@ async def ask_claude(user_text: str) -> str:
         results = []
         for b in resp.content:
             if b.type == "tool_use":
-                out = await asyncio.to_thread(run_tool, b.name, b.input)
+                if b.name == "find_contact":
+                    try:
+                        out = await tg_find_contact(b.input.get("query", ""))
+                    except Exception as e:
+                        log.exception("find_contact"); out = {"error": str(e)}
+                else:
+                    out = await asyncio.to_thread(run_tool, b.name, b.input)
                 log.info("tool %s -> %s", b.name, str(out)[:300])
                 short_in = {k: (v[:80] + "…" if isinstance(v, str) and len(v) > 80 else v) for k, v in b.input.items()}
                 short_out = {k: v for k, v in out.items() if k != "results"} if isinstance(out, dict) else out
@@ -651,6 +686,244 @@ async def ask_claude(user_text: str) -> str:
     note = ("\n\n[Служебно — действия, выполненные в этом ответе: " + "; ".join(actions) + "]") if actions else ""
     save_history("assistant", text + note)
     return text
+
+
+# ---------- Личный аккаунт Telegram владельца (Telethon) ----------
+_tg_client = None
+LOGIN = {}          # состояние входа: step, phone, phone_code_hash, client
+
+TRANSLIT = str.maketrans({"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo", "ж": "j", "з": "z",
+                          "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r",
+                          "с": "s", "т": "t", "у": "u", "ф": "f", "х": "x", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sh",
+                          "ъ": "", "ы": "i", "ь": "", "э": "e", "ю": "yu", "я": "ya", "ў": "o'", "қ": "q", "ғ": "g'", "ҳ": "h"})
+
+
+def norm_name(x: str) -> str:
+    import re
+    x = (x or "").lower().translate(TRANSLIT)
+    x = x.replace("kh", "x").replace("'", "").replace("`", "").replace("ʻ", "")
+    return re.sub(r"[^a-z0-9 ]+", "", x)
+
+
+def tg_ready() -> bool:
+    return bool(get_setting("tg_session") and get_setting("tg_api_id") and get_setting("tg_api_hash"))
+
+
+async def get_tg_client():
+    """Клиент личного аккаунта владельца (или None, если не подключён)."""
+    global _tg_client
+    if not tg_ready():
+        return None
+    if _tg_client is None:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        _tg_client = TelegramClient(StringSession(get_setting("tg_session")),
+                                    int(get_setting("tg_api_id")), get_setting("tg_api_hash"))
+    if not _tg_client.is_connected():
+        await _tg_client.connect()
+    if not await _tg_client.is_user_authorized():
+        return None
+    return _tg_client
+
+
+async def tg_find_contact(query: str) -> dict:
+    client = await get_tg_client()
+    if not client:
+        return {"error": "Личный Telegram не подключён. Мухаммаду нужно выполнить /tglogin."}
+    from telethon.tl.functions.contacts import GetContactsRequest
+    from telethon.tl.types import User
+    q = norm_name(query)
+    words = [w for w in q.split() if w]
+    found, seen = [], set()
+
+    def consider(u):
+        if not isinstance(u, User) or u.bot or u.deleted or u.id in seen:
+            return
+        full = " ".join(filter(None, [u.first_name, u.last_name]))
+        hay = norm_name(full + " " + (u.username or ""))
+        if words and all(w in hay for w in words):
+            seen.add(u.id)
+            found.append({"contact_id": u.id, "name": full or u.username, "username": u.username,
+                          "phone": ("+" + u.phone[-4:].rjust(len(u.phone), "•")) if u.phone else None,
+                          "_hash": u.access_hash})
+
+    res = await client(GetContactsRequest(hash=0))
+    for u in getattr(res, "users", []):
+        consider(u)
+    async for d in client.iter_dialogs(limit=300):
+        consider(d.entity)
+    for f in found:
+        with db() as c:
+            c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
+                      (f"peer:{f['contact_id']}", json.dumps({"hash": f["_hash"], "name": f["name"]})))
+    return {"contacts": [{k: v for k, v in f.items() if k != "_hash"} for f in found[:8]],
+            "note": "Если найдено несколько — уточни у Мухаммада, кому именно."}
+
+
+def outbox_create(contact_id: int, text: str, send_at: str) -> dict:
+    peer = get_setting(f"peer:{contact_id}")
+    if not peer:
+        return {"error": "Сначала найди контакт через find_contact"}
+    peer = json.loads(peer)
+    when = parse_time(send_at).strftime(TIME_FMT) if send_at else now_str()
+    with db() as c:
+        cur = c.execute("INSERT INTO outbox(peer_id, access_hash, peer_name, text, send_at, created) VALUES (?,?,?,?,?,?)",
+                        (contact_id, peer["hash"], peer["name"], text, when, now_str()))
+    return {"ok": True, "outbox_id": cur.lastrowid, "status": "ждёт подтверждения Мухаммада кнопкой",
+            "to": peer["name"], "send_at": when}
+
+
+def outbox_keyboard(oid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("✅ Подтвердить", callback_data=f"obok:{oid}"),
+                                  InlineKeyboardButton("✖️ Отменить", callback_data=f"obno:{oid}")]])
+
+
+async def notify_pending_outbox(bot, chat_id: int):
+    with db() as c:
+        rows = c.execute("SELECT * FROM outbox WHERE status='pending' AND notified=0").fetchall()
+        c.execute("UPDATE outbox SET notified=1 WHERE status='pending' AND notified=0")
+    for r in rows:
+        when = "сразу" if r["send_at"] <= now_str() else r["send_at"]
+        await bot.send_message(chat_id,
+            f"✉️ Сообщение от Вашего имени\nКому: {r['peer_name']}\nКогда: {when}\n\n{r['text']}",
+            reply_markup=outbox_keyboard(r["id"]))
+
+
+async def tg_send_outbox_row(r) -> str:
+    client = await get_tg_client()
+    if not client:
+        return "личный Telegram не подключён"
+    from telethon.tl.types import InputPeerUser
+    try:
+        await client.send_message(InputPeerUser(r["peer_id"], r["access_hash"] or 0), r["text"])
+        return ""
+    except Exception as e:
+        log.exception("outbox send")
+        return str(e)
+
+
+async def check_outbox(ctx: ContextTypes.DEFAULT_TYPE):
+    owner = get_owner()
+    if not owner:
+        return
+    with db() as c:
+        rows = c.execute("SELECT * FROM outbox WHERE status='confirmed' AND send_at<=?", (now_str(),)).fetchall()
+    for r in rows:
+        err = await tg_send_outbox_row(r)
+        with db() as c:
+            c.execute("UPDATE outbox SET status=?, error=? WHERE id=?", ("failed" if err else "sent", err or None, r["id"]))
+        await ctx.bot.send_message(owner, f"⚠️ Не отправилось {r['peer_name']}: {err}" if err
+                                   else f"📨 Отправлено {r['peer_name']}: «{r['text'][:80]}»")
+        save_history("assistant", f"[Служебно — сообщение #{r['id']} для {r['peer_name']} {'НЕ отправлено' if err else 'отправлено'}]")
+
+
+# --- вход в личный аккаунт через бота ---
+async def cmd_tglogin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    args = ctx.args or []
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    chat = update.effective_chat.id
+    if len(args) == 2 and args[0].isdigit():
+        set_setting("tg_api_id", args[0]); set_setting("tg_api_hash", args[1])
+    if not (get_setting("tg_api_id") and get_setting("tg_api_hash")):
+        await ctx.bot.send_message(chat,
+            "Шаг 1. Откройте my.telegram.org → войдите по номеру → API development tools → создайте приложение "
+            "(любое название). Затем пришлите сюда:\n/tglogin api_id api_hash\n(два значения через пробел)")
+        return
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    client = TelegramClient(StringSession(), int(get_setting("tg_api_id")), get_setting("tg_api_hash"))
+    await client.connect()
+    LOGIN.clear(); LOGIN.update({"step": "phone", "client": client})
+    await ctx.bot.send_message(chat, "Шаг 2. Пришлите номер телефона Вашего Telegram в формате +998XXXXXXXXX")
+
+
+async def login_step(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Обрабатывает сообщения во время входа. True — сообщение поглощено."""
+    if not LOGIN.get("step"):
+        return False
+    import re
+    text = (update.message.text or "").strip()
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    chat = update.effective_chat.id
+    client = LOGIN["client"]
+    if text.lower() in ("отмена", "cancel", "/cancel"):
+        LOGIN.clear(); await ctx.bot.send_message(chat, "Вход отменён."); return True
+    try:
+        if LOGIN["step"] == "phone":
+            phone = re.sub(r"[^\d+]", "", text)
+            sent = await client.send_code_request(phone)
+            LOGIN.update({"step": "code", "phone": phone, "hash": sent.phone_code_hash})
+            await ctx.bot.send_message(chat,
+                "Шаг 3. Telegram прислал Вам код. ВАЖНО: пришлите его с буквами между цифрами, "
+                "например код 12345 пишите так: 1a2b3c4d5 — иначе Telegram заблокирует код.")
+        elif LOGIN["step"] == "code":
+            code = re.sub(r"\D", "", text)
+            from telethon.errors import SessionPasswordNeededError
+            try:
+                await client.sign_in(LOGIN["phone"], code, phone_code_hash=LOGIN["hash"])
+            except SessionPasswordNeededError:
+                LOGIN["step"] = "password"
+                await ctx.bot.send_message(chat, "Шаг 4. У Вас включён облачный пароль. Пришлите его (сообщение сразу удалю).")
+                return True
+            await finish_login(ctx, chat)
+        elif LOGIN["step"] == "password":
+            await client.sign_in(password=text)
+            await finish_login(ctx, chat)
+    except Exception as e:
+        log.exception("tglogin")
+        LOGIN.clear()
+        await ctx.bot.send_message(chat, f"⚠️ Вход не удался: {e}\nПопробуйте снова: /tglogin")
+    return True
+
+
+async def finish_login(ctx, chat):
+    global _tg_client
+    client = LOGIN["client"]
+    set_setting("tg_session", client.session.save())
+    me = await client.get_me()
+    _tg_client = client
+    LOGIN.clear()
+    await ctx.bot.send_message(chat,
+        f"✅ Ваш Telegram подключён ({me.first_name}). Теперь можно: «Завтра в 10 напиши Шерзоду: пришли акт сверки». "
+        "Перед каждой отправкой я покажу текст и попрошу подтвердить.")
+
+
+async def cmd_tglogout(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    global _tg_client
+    if not is_owner(update):
+        return
+    try:
+        c = await get_tg_client()
+        if c:
+            await c.log_out()
+    except Exception:
+        pass
+    _tg_client = None
+    set_setting("tg_session", "")
+    await update.message.reply_text("Личный Telegram отключён, доступ бота к нему удалён.")
+
+
+async def cmd_outbox(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    with db() as c:
+        rows = c.execute("SELECT * FROM outbox WHERE status IN ('pending','confirmed') ORDER BY send_at").fetchall()
+    if not rows:
+        await update.message.reply_text("Запланированных сообщений нет.")
+        return
+    for r in rows:
+        st = "ждёт подтверждения" if r["status"] == "pending" else "запланировано"
+        await update.message.reply_text(f"#{r['id']} → {r['peer_name']}, {r['send_at']} ({st})\n{r['text']}",
+                                        reply_markup=outbox_keyboard(r["id"]) if r["status"] == "pending" else
+                                        InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Отменить", callback_data=f"obno:{r['id']}")]]))
 
 
 # ---------- Telegram ----------
@@ -681,7 +954,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "• «Каждый понедельник в 9 планёрка»\n"
         "• «Запомни: мой партнёр отвечает за продажи»\n"
         "• «Что у меня на сегодня?»\n\n"
-        "Команды: /tasks — задачи, /memory — что я о вас знаю, /clear — очистить историю диалога, /voice — выбрать голос, /claude — задачи у Claude, /library — библиотека книг")
+        "Команды: /tasks — задачи, /memory — что я о вас знаю, /clear — очистить историю диалога, /voice — выбрать голос, /claude — задачи у Claude, /library — библиотека книг, /outbox — сообщения людям, /tglogin — подключить свой Telegram")
 
 
 async def cmd_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -748,6 +1021,8 @@ async def cmd_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
+    if await login_step(update, ctx):
+        return
     await ctx.bot.send_chat_action(update.effective_chat.id, "typing")
     try:
         reply = await ask_claude(update.message.text)
@@ -756,6 +1031,7 @@ async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await send_long(update, f"⚠️ Ошибка: {e}")
         return
     await send_long(update, reply)
+    await notify_pending_outbox(ctx.bot, update.effective_chat.id)
     import re
     if re.search(r"голос|ovozli|ovoz bilan", update.message.text, re.I):
         await send_voice_reply(update, ctx, reply)
@@ -783,6 +1059,7 @@ async def handle_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await send_long(update, f"⚠️ Ошибка: {e}")
         return
     await send_long(update, reply)
+    await notify_pending_outbox(ctx.bot, update.effective_chat.id)
     await send_voice_reply(update, ctx, reply)
 
 
@@ -867,6 +1144,26 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         return
     action, tid = q.data.split(":")
+    if action in ("obok", "obno"):
+        oid = int(tid)
+        with db() as c:
+            r = c.execute("SELECT * FROM outbox WHERE id=?", (oid,)).fetchone()
+            if not r or r["status"] not in ("pending", "confirmed"):
+                await q.answer("Уже обработано"); return
+            c.execute("UPDATE outbox SET status=? WHERE id=?", ("confirmed" if action == "obok" else "cancelled", oid))
+        await q.answer()
+        if action == "obno":
+            await q.edit_message_text(q.message.text + "\n\n✖️ Отменено")
+            save_history("assistant", f"[Служебно — Мухаммад отменил сообщение #{oid} для {r['peer_name']}]")
+            return
+        if r["send_at"] <= now_str():
+            err = await tg_send_outbox_row(r)
+            with db() as c:
+                c.execute("UPDATE outbox SET status=?, error=? WHERE id=?", ("failed" if err else "sent", err or None, oid))
+            await q.edit_message_text(q.message.text + (f"\n\n⚠️ Не отправилось: {err}" if err else "\n\n📨 Отправлено"))
+        else:
+            await q.edit_message_text(q.message.text + f"\n\n✅ Подтверждено, отправлю {r['send_at']}")
+        return
     if action == "voice":
         set_setting("voice", tid)
         name = dict(VOICES).get(tid, tid)
@@ -1039,12 +1336,16 @@ def main():
     app.add_handler(CommandHandler("claude", cmd_claude))
     app.add_handler(CommandHandler("github", cmd_github))
     app.add_handler(CommandHandler("library", cmd_library))
+    app.add_handler(CommandHandler("tglogin", cmd_tglogin))
+    app.add_handler(CommandHandler("tglogout", cmd_tglogout))
+    app.add_handler(CommandHandler("outbox", cmd_outbox))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.job_queue.run_repeating(check_reminders, interval=30, first=5)
     app.job_queue.run_repeating(check_claude_results, interval=120, first=20)
+    app.job_queue.run_repeating(check_outbox, interval=30, first=15)
     if BRIEF_HOUR:
         app.job_queue.run_daily(morning_brief, time=dt.time(BRIEF_HOUR, 0, tzinfo=TZ))
     log.info("Бот запущен. Модель: %s, база: %s, владелец: %s, голос: %s", MODEL, DB_PATH,
