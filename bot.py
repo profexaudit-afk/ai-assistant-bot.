@@ -24,7 +24,8 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 _missing = [n for n, v in (("TELEGRAM_TOKEN", TELEGRAM_TOKEN), ("ANTHROPIC_API_KEY", ANTHROPIC_API_KEY)) if not v]
 if _missing:
     raise SystemExit("ОШИБКА: не задана переменная " + ", ".join(_missing) + " — добавьте её в Variables")
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")          # для голосовых, необязательно
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()   # для голосовых (платно), необязательно
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()       # для голосовых (бесплатно), необязательно
 OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)             # необязательно: кто первым нажмёт /start, станет владельцем
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Tashkent"))
@@ -41,7 +42,12 @@ for _noisy in ("httpx", "apscheduler"):
 
 claude = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
 openai_client = None
-if OPENAI_API_KEY:
+STT_MODEL = "whisper-1"
+if GROQ_API_KEY:
+    from openai import AsyncOpenAI
+    openai_client = AsyncOpenAI(api_key=GROQ_API_KEY, base_url="https://api.groq.com/openai/v1")
+    STT_MODEL = "whisper-large-v3"
+elif OPENAI_API_KEY:
     from openai import AsyncOpenAI
     openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
 
@@ -433,14 +439,16 @@ async def handle_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
     if not openai_client:
-        await update.message.reply_text("Голосовые не настроены (нужен OPENAI_API_KEY). Пока пишите текстом.")
+        await update.message.reply_text("Голосовые не настроены (нужен GROQ_API_KEY). Пока пишите текстом.")
         return
     await ctx.bot.send_chat_action(update.effective_chat.id, "typing")
     try:
         media = update.message.voice or update.message.audio
         f = await media.get_file()
         data = bytes(await f.download_as_bytearray())
-        tr = await openai_client.audio.transcriptions.create(model="whisper-1", file=("voice.ogg", data))
+        tr = await openai_client.audio.transcriptions.create(
+            model=STT_MODEL, file=("voice.ogg", data),
+            prompt="Голосовое сообщение ассистенту: задачи, напоминания, планы. Русский или узбекский язык.")
         text = tr.text.strip()
         await update.message.reply_text(f"🎙 {text}")
         reply = await ask_claude(text)
@@ -550,7 +558,8 @@ def main():
     app.job_queue.run_repeating(check_reminders, interval=30, first=5)
     if BRIEF_HOUR:
         app.job_queue.run_daily(morning_brief, time=dt.time(BRIEF_HOUR, 0, tzinfo=TZ))
-    log.info("Бот запущен. Модель: %s, база: %s, владелец: %s", MODEL, DB_PATH, get_owner() or "ещё не назначен")
+    log.info("Бот запущен. Модель: %s, база: %s, владелец: %s, голос: %s", MODEL, DB_PATH,
+             get_owner() or "ещё не назначен", STT_MODEL if openai_client else "выключен")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
