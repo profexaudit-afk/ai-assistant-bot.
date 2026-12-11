@@ -22,10 +22,10 @@ from telegram.ext import (
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 ANTHROPIC_API_KEY = os.environ["ANTHROPIC_API_KEY"]
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")          # для голосовых, необязательно
-OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)             # ваш Telegram ID
+OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)             # необязательно: кто первым нажмёт /start, станет владельцем
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Tashkent"))
-DB_PATH = os.environ.get("DB_PATH", "assistant.db")
+DB_PATH = os.environ.get("DB_PATH") or ("/data/assistant.db" if os.path.isdir("/data") else "assistant.db")
 BRIEF_HOUR = int(os.environ.get("BRIEF_HOUR", "8"))               # утренняя сводка, 0 = выкл
 HISTORY_LIMIT = 20
 TIME_FMT = "%Y-%m-%d %H:%M"
@@ -66,6 +66,7 @@ def init_db():
             fact TEXT NOT NULL,
             created TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             role TEXT NOT NULL,
@@ -73,6 +74,19 @@ def init_db():
             ts TEXT NOT NULL
         );
         """)
+
+
+def get_owner() -> int:
+    if OWNER_ID:
+        return OWNER_ID
+    with db() as c:
+        r = c.execute("SELECT value FROM settings WHERE key='owner'").fetchone()
+    return int(r["value"]) if r else 0
+
+
+def set_owner(uid: int):
+    with db() as c:
+        c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('owner', ?)", (str(uid),))
 
 
 def now_local() -> dt.datetime:
@@ -338,7 +352,8 @@ async def ask_claude(user_text: str) -> str:
 
 # ---------- Telegram ----------
 def is_owner(update: Update) -> bool:
-    return OWNER_ID and update.effective_user and update.effective_user.id == OWNER_ID
+    owner = get_owner()
+    return bool(owner) and update.effective_user is not None and update.effective_user.id == owner
 
 
 async def send_long(update: Update, text: str):
@@ -347,11 +362,9 @@ async def send_long(update: Update, text: str):
 
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    if not OWNER_ID:
-        await update.message.reply_text(
-            f"Ваш Telegram ID: {uid}\nВпишите его в OWNER_ID и перезапустите бота.")
-        return
+    if not get_owner():
+        set_owner(update.effective_user.id)
+        log.info("Владелец назначен: %s", update.effective_user.id)
     if not is_owner(update):
         return
     await update.message.reply_text(
@@ -471,7 +484,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def check_reminders(ctx: ContextTypes.DEFAULT_TYPE):
-    if not OWNER_ID:
+    owner = get_owner()
+    if not owner:
         return
     current = now_str()
     with db() as c:
@@ -479,7 +493,7 @@ async def check_reminders(ctx: ContextTypes.DEFAULT_TYPE):
                         "AND remind_at IS NOT NULL AND remind_at<=?", (current,)).fetchall()
         for r in due:
             try:
-                await ctx.bot.send_message(OWNER_ID, f"⏰ Напоминание:\n{r['text']}",
+                await ctx.bot.send_message(owner, f"⏰ Напоминание:\n{r['text']}",
                                            reply_markup=reminder_keyboard(r["id"]))
             except Exception:
                 log.exception("send reminder failed")
@@ -494,7 +508,8 @@ async def check_reminders(ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def morning_brief(ctx: ContextTypes.DEFAULT_TYPE):
-    if not OWNER_ID:
+    owner = get_owner()
+    if not owner:
         return
     today = now_local().strftime("%Y-%m-%d")
     with db() as c:
@@ -510,7 +525,7 @@ async def morning_brief(ctx: ContextTypes.DEFAULT_TYPE):
         parts += [f"• #{r['id']} {r['text']}" for r in overdue]
     if undated:
         parts.append(f"\n📋 Ещё задач без срока: {undated} (/tasks)")
-    await ctx.bot.send_message(OWNER_ID, "\n".join(parts))
+    await ctx.bot.send_message(owner, "\n".join(parts))
 
 
 def main():
