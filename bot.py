@@ -315,6 +315,12 @@ def build_system() -> str:
 4. Помогать думать: планировать, расписывать идеи по шагам, давать советы с учётом памяти.
 5. После действия подтверждай одной строкой: что записал и когда напомнишь.
 
+Важные правила честности:
+- Говори «записал/изменил/удалил» ТОЛЬКО если в этом ответе действительно вызвал инструмент и он вернул ok. Иначе сначала вызови инструмент.
+- Реальное состояние задач — это список «Открытые задачи» ниже, он всегда актуален. Верь ему.
+- Строки «[Служебно — действия…]» в истории — это журнал твоих прошлых действий; пользователю их не показывай и не цитируй.
+- Ты УМЕЕШЬ отвечать голосом: на голосовые сообщения бот автоматически озвучивает твой ответ женским голосом, а если в текстовом сообщении просят ответить голосом — тоже. Никогда не говори, что не можешь ответить голосом.
+
 Долговременная память (id, направление, факт):
 {mem}
 
@@ -342,6 +348,7 @@ def save_history(role: str, content: str):
 async def ask_claude(user_text: str) -> str:
     messages = load_history() + [{"role": "user", "content": user_text}]
     text = ""
+    actions = []
     for _ in range(8):
         resp = await claude.messages.create(
             model=MODEL, max_tokens=1500, system=build_system(),
@@ -355,6 +362,7 @@ async def ask_claude(user_text: str) -> str:
                 blocks.append({"type": "tool_use", "id": b.id, "name": b.name, "input": b.input})
                 out = run_tool(b.name, b.input)
                 log.info("tool %s %s -> %s", b.name, b.input, out)
+                actions.append(f"{b.name}({json.dumps(b.input, ensure_ascii=False)}) -> {json.dumps(out, ensure_ascii=False)}")
                 results.append({"type": "tool_result", "tool_use_id": b.id,
                                 "content": json.dumps(out, ensure_ascii=False)})
         if resp.stop_reason == "tool_use" and results:
@@ -365,7 +373,8 @@ async def ask_claude(user_text: str) -> str:
         break
     text = text or "Готово."
     save_history("user", user_text)
-    save_history("assistant", text)
+    note = ("\n\n[Служебно — действия, выполненные в этом ответе: " + "; ".join(actions) + "]") if actions else ""
+    save_history("assistant", text + note)
     return text
 
 
@@ -397,7 +406,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "• «Каждый понедельник в 9 планёрка»\n"
         "• «Запомни: мой партнёр отвечает за продажи»\n"
         "• «Что у меня на сегодня?»\n\n"
-        "Команды: /tasks — задачи, /memory — что я о вас знаю")
+        "Команды: /tasks — задачи, /memory — что я о вас знаю, /clear — очистить историю диалога")
 
 
 async def cmd_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -431,6 +440,14 @@ async def cmd_memory(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await send_long(update, "🧠 Что я знаю:" + "\n".join(out))
 
 
+async def cmd_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    with db() as c:
+        c.execute("DELETE FROM history")
+    await update.message.reply_text("🧹 История переписки очищена. Задачи и память на месте.")
+
+
 async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
@@ -439,8 +456,12 @@ async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         reply = await ask_claude(update.message.text)
     except Exception as e:
         log.exception("claude error")
-        reply = f"⚠️ Ошибка: {e}"
+        await send_long(update, f"⚠️ Ошибка: {e}")
+        return
     await send_long(update, reply)
+    import re
+    if re.search(r"голос|ovozli|ovoz bilan", update.message.text, re.I):
+        await send_voice_reply(update, ctx, reply)
 
 
 async def handle_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -586,6 +607,7 @@ def main():
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("tasks", cmd_tasks))
     app.add_handler(CommandHandler("memory", cmd_memory))
+    app.add_handler(CommandHandler("clear", cmd_clear))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
