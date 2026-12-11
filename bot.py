@@ -19,8 +19,11 @@ from telegram.ext import (
 )
 
 # ---------- Настройки ----------
-TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
-ANTHROPIC_API_KEY = os.environ["ANTHROPIC_API_KEY"]
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+_missing = [n for n, v in (("TELEGRAM_TOKEN", TELEGRAM_TOKEN), ("ANTHROPIC_API_KEY", ANTHROPIC_API_KEY)) if not v]
+if _missing:
+    raise SystemExit("ОШИБКА: не задана переменная " + ", ".join(_missing) + " — добавьте её в Variables")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")          # для голосовых, необязательно
 OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)             # необязательно: кто первым нажмёт /start, станет владельцем
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
