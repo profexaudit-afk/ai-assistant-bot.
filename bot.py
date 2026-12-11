@@ -54,7 +54,7 @@ elif OPENAI_API_KEY:
 # Озвучка ответов (только через OpenAI)
 tts_client = None
 TTS_MODEL = os.environ.get("TTS_MODEL", "gpt-4o-mini-tts")
-TTS_VOICE = os.environ.get("TTS_VOICE", "coral")   # нежный женский голос
+TTS_VOICE = os.environ.get("TTS_VOICE", "nova")   # молодой звонкий голос
 if OPENAI_API_KEY and os.environ.get("VOICE_REPLIES", "1") != "0":
     from openai import AsyncOpenAI
     tts_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
@@ -452,6 +452,10 @@ async def cmd_memory(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await send_long(update, "🧠 Что я знаю:" + "\n".join(out))
 
 
+VOICE_STYLE = ("Говори по-русски (или по-узбекски, если текст узбекский). Голос юной девушки: высокий, лёгкий, "
+               "звонкий и нежный, светлый, с улыбкой; без хрипотцы, без низких и грубых нот; живой, но неторопливый темп, "
+               "вежливая и тёплая интонация.")
+
 VOICES = [("nova", "Нова"), ("shimmer", "Шиммер"), ("sage", "Сейдж"),
           ("marin", "Марин"), ("alloy", "Аллой"), ("coral", "Корал")]
 
@@ -537,9 +541,7 @@ async def send_voice_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
         await ctx.bot.send_chat_action(update.effective_chat.id, "record_voice")
         resp = await tts_client.audio.speech.create(
             model=TTS_MODEL, voice=get_setting("voice", TTS_VOICE), input=speech, response_format="opus",
-            instructions=("Говори по-русски (или по-узбекски, если текст узбекский). Голос очень нежный, лёгкий, "
-                          "светлый и тёплый, с мягкой улыбкой; без хрипотцы и резкости; спокойный неторопливый темп, "
-                          "вежливая интонация, как у заботливой личной помощницы."))
+            instructions=VOICE_STYLE)
         await update.effective_message.reply_voice(voice=resp.content)
     except Exception:
         log.exception("tts error")
@@ -567,7 +569,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             resp = await tts_client.audio.speech.create(
                 model=TTS_MODEL, voice=tid, response_format="opus",
                 input=f"Здравствуйте! Это голос {name}. Я Ваша личная помощница и с радостью напомню Вам о делах.",
-                instructions="Очень нежно, мягко, тепло и спокойно, с лёгкой улыбкой.")
+                instructions=VOICE_STYLE)
             await q.message.reply_voice(voice=resp.content, caption=f"Голос «{name}» включён")
         except Exception as e:
             log.exception("voice sample")
