@@ -54,7 +54,7 @@ elif OPENAI_API_KEY:
 # Озвучка ответов (только через OpenAI)
 tts_client = None
 TTS_MODEL = os.environ.get("TTS_MODEL", "gpt-4o-mini-tts")
-TTS_VOICE = os.environ.get("TTS_VOICE", "nova")   # женский голос
+TTS_VOICE = os.environ.get("TTS_VOICE", "shimmer")   # мягкий женский голос
 if OPENAI_API_KEY and os.environ.get("VOICE_REPLIES", "1") != "0":
     from openai import AsyncOpenAI
     tts_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
@@ -486,7 +486,7 @@ async def send_voice_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
         await ctx.bot.send_chat_action(update.effective_chat.id, "record_voice")
         resp = await tts_client.audio.speech.create(
             model=TTS_MODEL, voice=TTS_VOICE, input=speech, response_format="opus",
-            instructions="Говори по-русски (или по-узбекски, если текст узбекский), спокойно, дружелюбно, в среднем темпе.")
+            instructions="Говори по-русски (или по-узбекски, если текст узбекский), мягко, тепло и спокойно, в неторопливом темпе.")
         await update.effective_message.reply_voice(voice=resp.content)
     except Exception:
         log.exception("tts error")
