@@ -54,7 +54,7 @@ elif OPENAI_API_KEY:
 # Озвучка ответов (только через OpenAI)
 tts_client = None
 TTS_MODEL = os.environ.get("TTS_MODEL", "gpt-4o-mini-tts")
-TTS_VOICE = os.environ.get("TTS_VOICE", "shimmer")   # мягкий женский голос
+TTS_VOICE = os.environ.get("TTS_VOICE", "coral")   # нежный женский голос
 if OPENAI_API_KEY and os.environ.get("VOICE_REPLIES", "1") != "0":
     from openai import AsyncOpenAI
     tts_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
@@ -304,7 +304,8 @@ def build_system() -> str:
         + (f" (повтор: {t['repeat']})" if t['repeat'] else "")
         for t in tasks) or "нет"
     return f"""Ты — личный AI-ассистент владельца. Общайся по-русски (если он пишет по-узбекски — отвечай по-узбекски).
-Стиль: коротко, по делу, дружелюбно, без воды. Ты в Telegram, поэтому без длинных простыней.
+Обращайся к владельцу строго на «Вы» (с вежливыми формами: «Вам», «Ваши», «напомню Вам»), никогда на «ты».
+Стиль: коротко, по делу, вежливо и тепло, без воды. Ты в Telegram, поэтому без длинных простыней.
 
 Сейчас: {n.strftime(TIME_FMT)}, {WEEKDAYS[n.weekday()]} (часовой пояс {TZ.key}).
 
@@ -507,7 +508,9 @@ async def send_voice_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
         await ctx.bot.send_chat_action(update.effective_chat.id, "record_voice")
         resp = await tts_client.audio.speech.create(
             model=TTS_MODEL, voice=TTS_VOICE, input=speech, response_format="opus",
-            instructions="Говори по-русски (или по-узбекски, если текст узбекский), мягко, тепло и спокойно, в неторопливом темпе.")
+            instructions=("Говори по-русски (или по-узбекски, если текст узбекский). Голос очень нежный, лёгкий, "
+                          "светлый и тёплый, с мягкой улыбкой; без хрипотцы и резкости; спокойный неторопливый темп, "
+                          "вежливая интонация, как у заботливой личной помощницы."))
         await update.effective_message.reply_voice(voice=resp.content)
     except Exception:
         log.exception("tts error")
