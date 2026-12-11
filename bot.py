@@ -275,6 +275,18 @@ TOOLS = [
         "input_schema": {"type": "object", "properties": {"query": {"type": "string", "description": "Имя/фамилия/username"}}, "required": ["query"]},
     },
     {
+        "name": "read_chat",
+        "description": ("Прочитать переписку Мухаммада с контактом из его личного Telegram (только по его просьбе): "
+                        "последние сообщения, за период или с поиском по слову. Затем перескажи/найди нужное. "
+                        "Не пересылай содержимое третьим лицам без его явной просьбы."),
+        "input_schema": {"type": "object", "properties": {
+            "contact_id": {"type": "integer"},
+            "limit": {"type": "integer", "description": "Сколько последних сообщений (до 400), по умолчанию 100"},
+            "since": {"type": "string", "description": "С какой даты, 'YYYY-MM-DD' (необязательно)"},
+            "search": {"type": "string", "description": "Искать сообщения с этим словом (необязательно)"}},
+            "required": ["contact_id"]},
+    },
+    {
         "name": "send_message",
         "description": ("Подготовить сообщение от имени Мухаммада (с его личного Telegram) найденному контакту — сейчас или в указанное время. "
                         "Сообщение НЕ уйдёт, пока Мухаммад не нажмёт «Подтвердить» на карточке, которую бот покажет. "
@@ -610,6 +622,7 @@ def build_system() -> str:
 
 Сообщения людям от имени Мухаммада:
 - Личный Telegram Мухаммада {tgstate}. Если просят написать кому-то (сейчас или в какое-то время) — find_contact, затем send_message с готовым текстом. Сообщение уйдёт только после его подтверждения кнопкой — так и скажи.
+- «Что писал / о чём договорились / найди в чате с X» → find_contact, затем read_chat (можно с since или search) и кратко перескажи по делу, с датами.
 - Голосом: «отправь голосовым»/«скажи голосом» → kind=tts (озвучка голосом помощницы). «Отправь моё голосовое / эту запись» → kind=my_voice (пересылается последняя запись Мухаммада; если он прислал голосовое, содержание которого и есть сообщение для человека, а сам попросил его отправить — тоже my_voice).
 - Если контакт не найден или найдено несколько — уточни. Если Telegram не подключён — скажи, что нужно один раз выполнить /tglogin.
 
@@ -689,11 +702,15 @@ async def ask_claude(user_text: str) -> str:
         results = []
         for b in resp.content:
             if b.type == "tool_use":
-                if b.name == "find_contact":
+                if b.name in ("find_contact", "read_chat"):
                     try:
-                        out = await tg_find_contact(b.input.get("query", ""))
+                        if b.name == "find_contact":
+                            out = await tg_find_contact(b.input.get("query", ""))
+                        else:
+                            out = await tg_read_chat(int(b.input["contact_id"]), b.input.get("limit") or 100,
+                                                     b.input.get("since") or "", b.input.get("search") or "")
                     except Exception as e:
-                        log.exception("find_contact"); out = {"error": str(e)}
+                        log.exception(b.name); out = {"error": str(e)}
                 else:
                     out = await asyncio.to_thread(run_tool, b.name, b.input)
                 log.info("tool %s -> %s", b.name, str(out)[:300])
@@ -793,6 +810,40 @@ async def tg_find_contact(query: str) -> dict:
 
 
 VOICE_DIR = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "voices")
+
+
+async def tg_read_chat(contact_id: int, limit: int = 100, since: str = "", search: str = "") -> dict:
+    client = await get_tg_client()
+    if not client:
+        return {"error": "Личный Telegram не подключён (/tglogin)."}
+    peer_s = get_setting(f"peer:{contact_id}")
+    if not peer_s:
+        return {"error": "Сначала найди контакт через find_contact"}
+    peer = json.loads(peer_s)
+    from telethon.tl.types import InputPeerUser
+    ip = InputPeerUser(contact_id, peer["hash"])
+    limit = max(1, min(int(limit or 100), 400))
+    since_dt = None
+    if since:
+        since_dt = parse_time(since if " " in since else since + " 00:00").replace(tzinfo=TZ)
+    out = []
+    kwargs = {"limit": limit}
+    if search:
+        kwargs["search"] = search
+    async for m in client.iter_messages(ip, **kwargs):
+        if since_dt and m.date.astimezone(TZ) < since_dt:
+            break
+        who = "Мухаммад" if m.out else peer["name"]
+        body = m.message or ""
+        if m.voice:
+            body = (body + " [голосовое]").strip()
+        elif m.media:
+            body = (body + " [файл/медиа]").strip()
+        if body:
+            out.append(f"{m.date.astimezone(TZ).strftime('%d.%m %H:%M')} {who}: {body}")
+    out.reverse()
+    text = "\n".join(out)
+    return {"chat_with": peer["name"], "messages": len(out), "text": text[-40000:]}
 
 
 def outbox_create(contact_id: int, text: str, send_at: str, kind: str = "text") -> dict:
