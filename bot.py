@@ -645,19 +645,37 @@ def save_history(role: str, content: str):
 _server_tools_ok = True
 
 
-async def call_claude(messages):
-    """Вызов Claude; если веб-инструменты недоступны в API — работаем без них, а не падаем."""
+def strip_thinking(messages):
+    out = []
+    for m in messages:
+        c = m["content"]
+        if isinstance(c, list):
+            c = [b for b in c if (getattr(b, "type", None) or (b.get("type") if isinstance(b, dict) else None))
+                 not in ("thinking", "redacted_thinking")]
+            if not c:
+                continue
+        out.append({"role": m["role"], "content": c})
+    return out
+
+
+async def call_claude(messages, system):
+    """Вызов Claude; system фиксирован на весь ход (иначе блоки размышлений становятся недействительными)."""
     global _server_tools_ok
     import anthropic as _a
     tools = TOOLS if _server_tools_ok else [t for t in TOOLS if "input_schema" in t]
     try:
-        return await claude.messages.create(model=MODEL, max_tokens=3000, system=build_system(),
+        return await claude.messages.create(model=MODEL, max_tokens=3000, system=system,
                                             tools=tools, messages=messages)
     except _a.BadRequestError as e:
-        if _server_tools_ok and ("web_" in str(e) or "tool" in str(e).lower()):
+        msg = str(e)
+        if "thinking" in msg and "signature" in msg:
+            log.warning("Убираю блоки размышлений и повторяю: %s", msg[:200])
+            return await claude.messages.create(model=MODEL, max_tokens=3000, system=system,
+                                                tools=tools, messages=strip_thinking(messages))
+        if _server_tools_ok and ("web_" in msg or "tool" in msg.lower()):
             log.warning("Веб-инструменты отключены: %s", e)
             _server_tools_ok = False
-            return await call_claude(messages)
+            return await call_claude(messages, system)
         raise
 
 
@@ -665,8 +683,9 @@ async def ask_claude(user_text: str) -> str:
     messages = load_history() + [{"role": "user", "content": user_text}]
     text = ""
     actions = []
+    system = build_system()          # один и тот же на весь ход
     for _ in range(12):
-        resp = await call_claude(messages)
+        resp = await call_claude(messages, system)
         results = []
         for b in resp.content:
             if b.type == "tool_use":
