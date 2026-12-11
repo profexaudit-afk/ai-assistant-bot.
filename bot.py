@@ -622,6 +622,7 @@ def build_system() -> str:
 
 Сообщения людям от имени Мухаммада:
 - Личный Telegram Мухаммада {tgstate}. Если просят написать кому-то (сейчас или в какое-то время) — find_contact, затем send_message с готовым текстом. Сообщение уйдёт только после его подтверждения кнопкой — так и скажи.
+- Переписка Мухаммада — строго конфиденциальна: читай её только когда он прямо просит, отвечай только ему, не цитируй больше нужного, никогда не передавай её содержимое другим людям, Claude-задачам или в память (remember), если он прямо не попросил.
 - «Что писал / о чём договорились / найди в чате с X» → find_contact, затем read_chat (можно с since или search) и кратко перескажи по делу, с датами.
 - Голосом: «отправь голосовым»/«скажи голосом» → kind=tts (озвучка голосом помощницы). «Отправь моё голосовое / эту запись» → kind=my_voice (пересылается последняя запись Мухаммада; если он прислал голосовое, содержание которого и есть сообщение для человека, а сам попросил его отправить — тоже my_voice).
 - Если контакт не найден или найдено несколько — уточни. Если Telegram не подключён — скажи, что нужно один раз выполнить /tglogin.
@@ -652,7 +653,7 @@ def load_history() -> list:
 def save_history(role: str, content: str):
     with db() as c:
         c.execute("INSERT INTO history(role, content, ts) VALUES (?,?,?)", (role, content, now_str()))
-        c.execute("DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT 200)")
+        c.execute("DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT 100)")
 
 
 _server_tools_ok = True
@@ -713,9 +714,11 @@ async def ask_claude(user_text: str) -> str:
                         log.exception(b.name); out = {"error": str(e)}
                 else:
                     out = await asyncio.to_thread(run_tool, b.name, b.input)
-                log.info("tool %s -> %s", b.name, str(out)[:300])
+                log.info("tool %s -> %s", b.name,
+                         "ok" if isinstance(out, dict) and not out.get("error") else str(out)[:200])   # без содержимого переписки
                 short_in = {k: (v[:80] + "…" if isinstance(v, str) and len(v) > 80 else v) for k, v in b.input.items()}
-                short_out = {k: v for k, v in out.items() if k != "results"} if isinstance(out, dict) else out
+                short_out = ({k: v for k, v in out.items() if k not in ("results", "text", "contacts", "parts")}
+                             if isinstance(out, dict) else out)
                 actions.append(f"{b.name}({json.dumps(short_in, ensure_ascii=False)}) -> {json.dumps(short_out, ensure_ascii=False)[:300]}")
                 results.append({"type": "tool_result", "tool_use_id": b.id,
                                 "content": json.dumps(out, ensure_ascii=False)[:60000]})
@@ -813,6 +816,8 @@ VOICE_DIR = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "voices")
 
 
 async def tg_read_chat(contact_id: int, limit: int = 100, since: str = "", search: str = "") -> dict:
+    if get_setting("chat_read", "on") != "on":
+        return {"error": "Чтение переписки выключено владельцем (/privacy). Скажи Мухаммаду, что его можно включить командой /privacy."}
     client = await get_tg_client()
     if not client:
         return {"error": "Личный Telegram не подключён (/tglogin)."}
@@ -1025,6 +1030,26 @@ async def cmd_tglogout(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _tg_client = None
     set_setting("tg_session", "")
     await update.message.reply_text("Личный Telegram отключён, доступ бота к нему удалён.")
+
+
+async def cmd_privacy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    arg = (ctx.args[0].lower() if ctx.args else "")
+    if arg in ("on", "off"):
+        set_setting("chat_read", arg)
+    if arg == "wipe":
+        with db() as c:
+            c.execute("DELETE FROM history")
+        await update.message.reply_text("🧹 История диалога с ботом стёрта с сервера.")
+        return
+    st = get_setting("chat_read", "on")
+    await update.message.reply_text(
+        f"🔒 Приватность\n\nЧтение Вашей переписки ботом: {'ВКЛЮЧЕНО' if st == 'on' else 'ВЫКЛЮЧЕНО'}\n\n"
+        "/privacy off — запретить боту читать переписку (отправка сообщений останется)\n"
+        "/privacy on — разрешить снова\n"
+        "/privacy wipe — стереть историю диалога с ботом на сервере\n"
+        "/tglogout — полностью отключить бота от Вашего Telegram")
 
 
 async def cmd_outbox(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1462,6 +1487,7 @@ def main():
     app.add_handler(CommandHandler("tglogin", cmd_tglogin))
     app.add_handler(CommandHandler("tglogout", cmd_tglogout))
     app.add_handler(CommandHandler("outbox", cmd_outbox))
+    app.add_handler(CommandHandler("privacy", cmd_privacy))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
