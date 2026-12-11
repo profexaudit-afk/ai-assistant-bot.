@@ -356,6 +356,10 @@ async def ask_claude(user_text: str) -> str:
 # ---------- Telegram ----------
 def is_owner(update: Update) -> bool:
     owner = get_owner()
+    if not owner and update.effective_user is not None:
+        set_owner(update.effective_user.id)
+        log.info("Владелец назначен: %s", update.effective_user.id)
+        owner = update.effective_user.id
     return bool(owner) and update.effective_user is not None and update.effective_user.id == owner
 
 
@@ -544,7 +548,7 @@ def main():
     app.job_queue.run_repeating(check_reminders, interval=30, first=5)
     if BRIEF_HOUR:
         app.job_queue.run_daily(morning_brief, time=dt.time(BRIEF_HOUR, 0, tzinfo=TZ))
-    log.info("Бот запущен. Модель: %s", MODEL)
+    log.info("Бот запущен. Модель: %s, база: %s, владелец: %s", MODEL, DB_PATH, get_owner() or "ещё не назначен")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
