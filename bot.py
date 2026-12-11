@@ -108,6 +108,17 @@ def set_owner(uid: int):
         c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('owner', ?)", (str(uid),))
 
 
+def get_setting(key: str, default: str = "") -> str:
+    with db() as c:
+        r = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return r["value"] if r else default
+
+
+def set_setting(key: str, value: str):
+    with db() as c:
+        c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (key, value))
+
+
 def now_local() -> dt.datetime:
     return dt.datetime.now(TZ).replace(tzinfo=None, second=0, microsecond=0)
 
@@ -407,7 +418,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "• «Каждый понедельник в 9 планёрка»\n"
         "• «Запомни: мой партнёр отвечает за продажи»\n"
         "• «Что у меня на сегодня?»\n\n"
-        "Команды: /tasks — задачи, /memory — что я о вас знаю, /clear — очистить историю диалога")
+        "Команды: /tasks — задачи, /memory — что я о вас знаю, /clear — очистить историю диалога, /voice — выбрать голос")
 
 
 async def cmd_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -439,6 +450,24 @@ async def cmd_memory(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             out.append(f"\n📂 {cat}")
         out.append(f"[{r['id']}] {r['fact']}")
     await send_long(update, "🧠 Что я знаю:" + "\n".join(out))
+
+
+VOICES = [("nova", "Нова"), ("shimmer", "Шиммер"), ("sage", "Сейдж"),
+          ("marin", "Марин"), ("alloy", "Аллой"), ("coral", "Корал")]
+
+
+async def cmd_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    if not tts_client:
+        await update.message.reply_text("Озвучка не подключена (нужен OPENAI_API_KEY).")
+        return
+    current = get_setting("voice", TTS_VOICE)
+    rows = [[InlineKeyboardButton(("✅ " if v == current else "▶️ ") + n, callback_data=f"voice:{v}")]
+            for v, n in VOICES]
+    await update.message.reply_text(
+        "Выберите голос: нажмите — я пришлю образец и сразу его включу.",
+        reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def cmd_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -507,7 +536,7 @@ async def send_voice_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text:
     try:
         await ctx.bot.send_chat_action(update.effective_chat.id, "record_voice")
         resp = await tts_client.audio.speech.create(
-            model=TTS_MODEL, voice=TTS_VOICE, input=speech, response_format="opus",
+            model=TTS_MODEL, voice=get_setting("voice", TTS_VOICE), input=speech, response_format="opus",
             instructions=("Говори по-русски (или по-узбекски, если текст узбекский). Голос очень нежный, лёгкий, "
                           "светлый и тёплый, с мягкой улыбкой; без хрипотцы и резкости; спокойный неторопливый темп, "
                           "вежливая интонация, как у заботливой личной помощницы."))
@@ -530,6 +559,20 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         return
     action, tid = q.data.split(":")
+    if action == "voice":
+        set_setting("voice", tid)
+        name = dict(VOICES).get(tid, tid)
+        await q.answer(f"Голос: {name}")
+        try:
+            resp = await tts_client.audio.speech.create(
+                model=TTS_MODEL, voice=tid, response_format="opus",
+                input=f"Здравствуйте! Это голос {name}. Я Ваша личная помощница и с радостью напомню Вам о делах.",
+                instructions="Очень нежно, мягко, тепло и спокойно, с лёгкой улыбкой.")
+            await q.message.reply_voice(voice=resp.content, caption=f"Голос «{name}» включён")
+        except Exception as e:
+            log.exception("voice sample")
+            await q.message.reply_text(f"⚠️ Не получилось озвучить: {e}")
+        return
     tid = int(tid)
     with db() as c:
         r = c.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
@@ -611,6 +654,7 @@ def main():
     app.add_handler(CommandHandler("tasks", cmd_tasks))
     app.add_handler(CommandHandler("memory", cmd_memory))
     app.add_handler(CommandHandler("clear", cmd_clear))
+    app.add_handler(CommandHandler("voice", cmd_voice))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
