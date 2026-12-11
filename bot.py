@@ -32,6 +32,8 @@ TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Tashkent"))
 DB_PATH = os.environ.get("DB_PATH") or ("/data/assistant.db" if os.path.isdir("/data") else "assistant.db")
 BRIEF_HOUR = int(os.environ.get("BRIEF_HOUR", "8"))               # утренняя сводка, 0 = выкл
 HISTORY_LIMIT = 20
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()          # доступ к очереди задач для Claude
+TASKS_REPO = os.environ.get("TASKS_REPO", "profexaudit-afk/assistant-tasks").strip()
 TIME_FMT = "%Y-%m-%d %H:%M"
 WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
 
@@ -205,6 +207,22 @@ TOOLS = [
         "input_schema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
     },
     {
+        "name": "delegate_to_claude",
+        "description": ("Передать задачу большому Claude (ассистенту владельца в claude.ai), который умеет "
+                        "исследовать интернет, писать документы, посты, код, дорабатывать этого бота и т.п. "
+                        "Используй, когда владелец прямо просит передать задачу Claude/Клоду (\"Claude, сделай...\", "
+                        "\"передай Клоду...\") или когда задача явно больше, чем ты можешь сделать в чате, и владелец согласен. "
+                        "Claude возьмёт задачу в течение часа, результат придёт сюда в Telegram."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Короткое название задачи"},
+                "details": {"type": "string", "description": "Подробное описание: что сделать, для чего, формат результата, сроки — всё, что сказал владелец, его словами"},
+            },
+            "required": ["title", "details"],
+        },
+    },
+    {
         "name": "remember",
         "description": ("Сохранить в долговременную память важный факт о пользователе, его бизнесе, людях, "
                         "направлениях, предпочтениях. Используй, когда пользователь учит тебя или сообщает что-то, "
@@ -224,6 +242,25 @@ TOOLS = [
         "input_schema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
     },
 ]
+
+
+# ---------- Очередь задач для Claude (GitHub Issues) ----------
+def gh_headers() -> dict:
+    return {"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "assistant-bot"}
+
+
+def create_claude_task(title: str, details: str) -> dict:
+    if not GITHUB_TOKEN:
+        return {"error": "Передача задач Claude не настроена (нет GITHUB_TOKEN)"}
+    import httpx
+    body = (f"{details}\n\n---\nОтправлено из Telegram-бота: {now_str()} ({TZ.key}).\n"
+            "Результат напишите комментарием к этой задаче и поставьте метку `done` — бот перешлёт его владельцу.")
+    r = httpx.post(f"https://api.github.com/repos/{TASKS_REPO}/issues", headers=gh_headers(),
+                   json={"title": title, "body": body, "labels": ["claude"]}, timeout=20)
+    if r.status_code >= 300:
+        return {"error": f"GitHub {r.status_code}: {r.text[:200]}"}
+    return {"ok": True, "number": r.json()["number"]}
 
 
 def task_row(r) -> dict:
@@ -285,6 +322,9 @@ def run_tool(name: str, a: dict) -> dict:
                 n = c.execute("DELETE FROM tasks WHERE id=?", (a["id"],)).rowcount
                 return {"ok": bool(n)}
 
+            if name == "delegate_to_claude":
+                return create_claude_task(a["title"], a["details"])
+
             if name == "remember":
                 cur = c.execute("INSERT INTO memory(category, fact, created) VALUES (?,?,?)",
                                 (a["category"].strip().lower(), a["fact"], now_str()))
@@ -324,6 +364,7 @@ def build_system() -> str:
 1. Принимать задачи и идеи. Если есть время («завтра в 10», «через 2 часа», «в пятницу утром») — сразу создавай задачу с remind_at. «Утром» = 09:00, «днём» = 14:00, «вечером» = 19:00, если не сказано иное. Если времени нет — создай задачу без напоминания и одной фразой спроси, напомнить ли.
 2. Повторяющиеся дела («каждый день», «по будням», «каждый месяц 5-го») — используй repeat.
 3. Учиться: когда хозяин рассказывает о себе, бизнесе, людях, целях, правилах — сохраняй через remember. Не дублируй то, что уже есть в памяти.
+3а. Если владелец говорит «Claude, …», «Клод, …», «передай Клоду …» — это задача для большого Claude: сразу вызови delegate_to_claude, подробно и его словами описав задачу, и ответь, что передала и результат придёт в течение часа.
 4. Помогать думать: планировать, расписывать идеи по шагам, давать советы с учётом памяти.
 5. После действия подтверждай одной строкой: что записал и когда напомнишь.
 
@@ -418,7 +459,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "• «Каждый понедельник в 9 планёрка»\n"
         "• «Запомни: мой партнёр отвечает за продажи»\n"
         "• «Что у меня на сегодня?»\n\n"
-        "Команды: /tasks — задачи, /memory — что я о вас знаю, /clear — очистить историю диалога, /voice — выбрать голос")
+        "Команды: /tasks — задачи, /memory — что я о вас знаю, /clear — очистить историю диалога, /voice — выбрать голос, /claude — задачи у Claude")
 
 
 async def cmd_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -627,6 +668,53 @@ async def check_reminders(ctx: ContextTypes.DEFAULT_TYPE):
                 c.execute("UPDATE tasks SET reminded=1 WHERE id=?", (r["id"],))
 
 
+async def check_claude_results(ctx: ContextTypes.DEFAULT_TYPE):
+    owner = get_owner()
+    if not owner or not GITHUB_TOKEN:
+        return
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=20, headers=gh_headers()) as h:
+            r = await h.get(f"https://api.github.com/repos/{TASKS_REPO}/issues",
+                            params={"labels": "done", "state": "all", "per_page": 20})
+            r.raise_for_status()
+            for issue in r.json():
+                labels = {l["name"] for l in issue.get("labels", [])}
+                if "reported" in labels or "pull_request" in issue:
+                    continue
+                cr = await h.get(issue["comments_url"], params={"per_page": 100})
+                comments = cr.json() if cr.status_code < 300 else []
+                result = comments[-1]["body"] if comments else "(Claude не оставил комментария)"
+                text = f"✅ Claude выполнил задачу #{issue['number']}: {issue['title']}\n\n{result}"
+                for i in range(0, len(text), 4000):
+                    await ctx.bot.send_message(owner, text[i:i + 4000])
+                await h.post(f"{issue['url']}/labels", json={"labels": ["reported"]})
+                save_history("assistant", f"[Служебно — Claude выполнил задачу #{issue['number']} «{issue['title']}», результат отправлен владельцу]")
+    except Exception:
+        log.exception("check_claude_results")
+
+
+async def cmd_claude(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    if not GITHUB_TOKEN:
+        await update.message.reply_text("Передача задач Claude пока не настроена.")
+        return
+    import httpx
+    async with httpx.AsyncClient(timeout=20, headers=gh_headers()) as h:
+        r = await h.get(f"https://api.github.com/repos/{TASKS_REPO}/issues",
+                        params={"labels": "claude", "state": "open", "per_page": 30})
+    items = [i for i in r.json() if "pull_request" not in i] if r.status_code < 300 else []
+    if not items:
+        await update.message.reply_text("У Claude сейчас нет задач в очереди. Напишите: «Claude, сделай …»")
+        return
+    lines = []
+    for i in items:
+        st = "⏳ в работе" if any(l["name"] == "in-progress" for l in i["labels"]) else "🕐 в очереди"
+        lines.append(f"#{i['number']} {i['title']} — {st}")
+    await update.message.reply_text("🤖 Задачи у Claude:\n\n" + "\n".join(lines))
+
+
 async def morning_brief(ctx: ContextTypes.DEFAULT_TYPE):
     owner = get_owner()
     if not owner:
@@ -657,10 +745,12 @@ def main():
     app.add_handler(CommandHandler("memory", cmd_memory))
     app.add_handler(CommandHandler("clear", cmd_clear))
     app.add_handler(CommandHandler("voice", cmd_voice))
+    app.add_handler(CommandHandler("claude", cmd_claude))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.job_queue.run_repeating(check_reminders, interval=30, first=5)
+    app.job_queue.run_repeating(check_claude_results, interval=120, first=20)
     if BRIEF_HOUR:
         app.job_queue.run_daily(morning_brief, time=dt.time(BRIEF_HOUR, 0, tzinfo=TZ))
     log.info("Бот запущен. Модель: %s, база: %s, владелец: %s, голос: %s", MODEL, DB_PATH,
