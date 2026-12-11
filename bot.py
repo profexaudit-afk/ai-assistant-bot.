@@ -1052,6 +1052,26 @@ async def cmd_privacy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "/tglogout — полностью отключить бота от Вашего Telegram")
 
 
+async def cmd_devices(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    client = await get_tg_client()
+    if not client:
+        await update.message.reply_text("Ваш Telegram не подключён к боту.")
+        return
+    from telethon.tl.functions.account import GetAuthorizationsRequest
+    res = await client(GetAuthorizationsRequest())
+    lines = []
+    for a in res.authorizations:
+        mark = "🤖 бот (этот помощник)" if a.current else ""
+        when = a.date_active.astimezone(TZ).strftime("%d.%m.%Y %H:%M") if a.date_active else "?"
+        lines.append(f"• {a.device_model or ''} {a.platform or ''} — {a.app_name or ''}\n"
+                     f"   {a.country or ''} {a.ip or ''}, активность: {when} {mark}")
+    await update.message.reply_text(
+        "📱 Устройства, где открыт Ваш Telegram:\n\n" + "\n".join(lines) +
+        "\n\nЕсли видите незнакомое: Telegram → Настройки → Устройства → завершите его.")
+
+
 async def cmd_outbox(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
@@ -1488,6 +1508,7 @@ def main():
     app.add_handler(CommandHandler("tglogout", cmd_tglogout))
     app.add_handler(CommandHandler("outbox", cmd_outbox))
     app.add_handler(CommandHandler("privacy", cmd_privacy))
+    app.add_handler(CommandHandler("devices", cmd_devices))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
