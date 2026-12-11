@@ -51,6 +51,14 @@ elif OPENAI_API_KEY:
     from openai import AsyncOpenAI
     openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
 
+# Озвучка ответов (только через OpenAI)
+tts_client = None
+TTS_MODEL = os.environ.get("TTS_MODEL", "gpt-4o-mini-tts")
+TTS_VOICE = os.environ.get("TTS_VOICE", "onyx")
+if OPENAI_API_KEY and os.environ.get("VOICE_REPLIES", "1") != "0":
+    from openai import AsyncOpenAI
+    tts_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
+
 
 # ---------- База данных ----------
 def db():
@@ -454,8 +462,34 @@ async def handle_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         reply = await ask_claude(text)
     except Exception as e:
         log.exception("voice error")
-        reply = f"⚠️ Ошибка: {e}"
+        await send_long(update, f"⚠️ Ошибка: {e}")
+        return
     await send_long(update, reply)
+    await send_voice_reply(update, ctx, reply)
+
+
+def clean_for_speech(text: str) -> str:
+    import re
+    t = re.sub(r"[*_`#>]+", "", text)
+    t = re.sub(r"https?://\S+", "", t)
+    return t.strip()[:1500]
+
+
+async def send_voice_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    """Озвучить ответ и отправить голосовым. Если не вышло — текст уже отправлен."""
+    if not tts_client:
+        return
+    speech = clean_for_speech(text)
+    if not speech:
+        return
+    try:
+        await ctx.bot.send_chat_action(update.effective_chat.id, "record_voice")
+        resp = await tts_client.audio.speech.create(
+            model=TTS_MODEL, voice=TTS_VOICE, input=speech, response_format="opus",
+            instructions="Говори по-русски (или по-узбекски, если текст узбекский), спокойно, дружелюбно, в среднем темпе.")
+        await update.effective_message.reply_voice(voice=resp.content)
+    except Exception:
+        log.exception("tts error")
 
 
 def reminder_keyboard(task_id: int) -> InlineKeyboardMarkup:
