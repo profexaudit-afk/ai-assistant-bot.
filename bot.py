@@ -36,6 +36,8 @@ WEEKDAYS = ["понедельник", "вторник", "среда", "четв�
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("assistant")
+for _noisy in ("httpx", "apscheduler"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)   # не печатать токен в логах
 
 claude = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
 openai_client = None
