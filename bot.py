@@ -32,7 +32,8 @@ TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Tashkent"))
 DB_PATH = os.environ.get("DB_PATH") or ("/data/assistant.db" if os.path.isdir("/data") else "assistant.db")
 BRIEF_HOUR = int(os.environ.get("BRIEF_HOUR", "8"))               # утренняя сводка, 0 = выкл
 HISTORY_LIMIT = 20
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()          # доступ к очереди задач для Claude
+_env_gh = os.environ.get("GITHUB_TOKEN", "").strip()
+GITHUB_TOKEN_ENV = _env_gh if _env_gh.startswith(("github_pat_", "ghp_")) else ""   # доступ к очереди задач для Claude
 TASKS_REPO = os.environ.get("TASKS_REPO", "profexaudit-afk/assistant-tasks").strip()
 TIME_FMT = "%Y-%m-%d %H:%M"
 WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
@@ -245,13 +246,17 @@ TOOLS = [
 
 
 # ---------- Очередь задач для Claude (GitHub Issues) ----------
+def gh_token() -> str:
+    return get_setting("github_token", "") or GITHUB_TOKEN_ENV
+
+
 def gh_headers() -> dict:
-    return {"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json",
+    return {"Authorization": f"Bearer {gh_token()}", "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "assistant-bot"}
 
 
 def create_claude_task(title: str, details: str) -> dict:
-    if not GITHUB_TOKEN:
+    if not gh_token():
         return {"error": "Передача задач Claude не настроена (нет GITHUB_TOKEN)"}
     import httpx
     body = (f"{details}\n\n---\nОтправлено из Telegram-бота: {now_str()} ({TZ.key}).\n"
@@ -670,7 +675,7 @@ async def check_reminders(ctx: ContextTypes.DEFAULT_TYPE):
 
 async def check_claude_results(ctx: ContextTypes.DEFAULT_TYPE):
     owner = get_owner()
-    if not owner or not GITHUB_TOKEN:
+    if not owner or not gh_token():
         return
     import httpx
     try:
@@ -694,11 +699,37 @@ async def check_claude_results(ctx: ContextTypes.DEFAULT_TYPE):
         log.exception("check_claude_results")
 
 
+async def cmd_github(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    token = " ".join(ctx.args).strip() if ctx.args else ""
+    try:
+        await update.message.delete()   # не держать ключ в переписке
+    except Exception:
+        pass
+    if not token.startswith(("github_pat_", "ghp_")):
+        await ctx.bot.send_message(update.effective_chat.id,
+            "Отправьте так: /github github_pat_… (ключ GitHub целиком, через пробел после команды)")
+        return
+    import httpx
+    async with httpx.AsyncClient(timeout=20) as h:
+        r = await h.get(f"https://api.github.com/repos/{TASKS_REPO}",
+                        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                                 "User-Agent": "assistant-bot"})
+    if r.status_code != 200:
+        await ctx.bot.send_message(update.effective_chat.id, f"⚠️ GitHub не принял ключ ({r.status_code}). Проверьте, что скопировали его целиком.")
+        return
+    set_setting("github_token", token)
+    await ctx.bot.send_message(update.effective_chat.id,
+        "✅ Связь с Claude настроена. Сообщение с ключом я удалила.\n"
+        "Теперь пишите: «Claude, сделай …» — задача уйдёт Claude, результат придёт сюда.")
+
+
 async def cmd_claude(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
-    if not GITHUB_TOKEN:
-        await update.message.reply_text("Передача задач Claude пока не настроена.")
+    if not gh_token():
+        await update.message.reply_text("Передача задач Claude пока не настроена. Отправьте: /github <ключ>")
         return
     import httpx
     async with httpx.AsyncClient(timeout=20, headers=gh_headers()) as h:
@@ -746,6 +777,7 @@ def main():
     app.add_handler(CommandHandler("clear", cmd_clear))
     app.add_handler(CommandHandler("voice", cmd_voice))
     app.add_handler(CommandHandler("claude", cmd_claude))
+    app.add_handler(CommandHandler("github", cmd_github))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
