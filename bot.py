@@ -54,7 +54,7 @@ elif OPENAI_API_KEY:
 # Озвучка ответов (только через OpenAI)
 tts_client = None
 TTS_MODEL = os.environ.get("TTS_MODEL", "gpt-4o-mini-tts")
-TTS_VOICE = os.environ.get("TTS_VOICE", "onyx")
+TTS_VOICE = os.environ.get("TTS_VOICE", "nova")   # женский голос
 if OPENAI_API_KEY and os.environ.get("VOICE_REPLIES", "1") != "0":
     from openai import AsyncOpenAI
     tts_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
