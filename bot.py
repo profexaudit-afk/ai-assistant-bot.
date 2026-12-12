@@ -623,6 +623,7 @@ def build_system() -> str:
 Сообщения людям от имени Мухаммада:
 - Личный Telegram Мухаммада {tgstate}. Если просят написать кому-то (сейчас или в какое-то время) — find_contact, затем send_message с готовым текстом. Сообщение уйдёт только после его подтверждения кнопкой — так и скажи.
 - Переписка Мухаммада — строго конфиденциальна: читай её только когда он прямо просит, отвечай только ему, не цитируй больше нужного, никогда не передавай её содержимое другим людям, Claude-задачам или в память (remember), если он прямо не попросил.
+- Переписку с контактами, у которых read_blocked=true (например, MLK), читать запрещено — бот всё равно откажет. Не пытайся обойти запрет; писать им — только по прямой просьбе Мухаммада.
 - «Что писал / о чём договорились / найди в чате с X» → find_contact, затем read_chat (можно с since или search) и кратко перескажи по делу, с датами.
 - Голосом: «отправь голосовым»/«скажи голосом» → kind=tts (озвучка голосом помощницы). «Отправь моё голосовое / эту запись» → kind=my_voice (пересылается последняя запись Мухаммада; если он прислал голосовое, содержание которого и есть сообщение для человека, а сам попросил его отправить — тоже my_voice).
 - Если контакт не найден или найдено несколько — уточни. Если Telegram не подключён — скажи, что нужно один раз выполнить /tglogin.
@@ -757,6 +758,63 @@ def norm_name(x: str) -> str:
     return re.sub(r"[^a-z0-9 ]+", "", x)
 
 
+# ---------- Жёсткий запрет на чтение переписки с отдельными контактами ----------
+# Список задаётся в коде (+ переменная NO_READ_CHATS и команда владельца /nochat add).
+# Ассистент (Claude) не может его изменить: у него нет инструмента для записи настроек.
+NO_READ_DEFAULT = ["mlk_miir", "mlk"]          # username или слово в имени; контакт MLK
+NO_READ_EXTRA = [x.strip() for x in os.environ.get("NO_READ_CHATS", "").split(",") if x.strip()]
+
+
+def _noread_rules() -> tuple:
+    """Возвращает (ids, usernames, name_words) из кода, env и настроек владельца."""
+    ids, unames, words = set(), set(), set()
+    try:
+        extra = json.loads(get_setting("noread_rules", "[]") or "[]")
+    except Exception:
+        extra = []
+    for x in NO_READ_DEFAULT + NO_READ_EXTRA + list(extra):
+        x = str(x).strip().lower().lstrip("@")
+        if not x:
+            continue
+        if x.lstrip("-").isdigit():
+            ids.add(int(x))
+        else:
+            unames.add(x)
+            words.add(norm_name(x).replace(" ", ""))
+    try:
+        ids |= {int(i) for i in json.loads(get_setting("noread_ids", "[]") or "[]")}
+    except Exception:
+        pass
+    return ids, unames, words
+
+
+def is_read_blocked(user_id=None, username: str = "", first: str = "", last: str = "", name: str = "") -> bool:
+    ids, unames, words = _noread_rules()
+    if user_id is not None and int(user_id) in ids:
+        return True
+    u = (username or "").lower().lstrip("@")
+    if u and (u in unames or any(w and w in u for w in words)):
+        return True
+    full = " ".join(filter(None, [first, last, name]))
+    tokens = set(norm_name(full).split())
+    compact = norm_name(full).replace(" ", "")
+    return any(w and (w in tokens or w == compact) for w in words)
+
+
+def remember_blocked_id(user_id: int):
+    try:
+        cur = set(json.loads(get_setting("noread_ids", "[]") or "[]"))
+    except Exception:
+        cur = set()
+    if int(user_id) not in cur:
+        cur.add(int(user_id))
+        set_setting("noread_ids", json.dumps(sorted(cur)))
+
+
+NO_READ_MSG = ("Чтение переписки с этим контактом запрещено владельцем на уровне кода бота. "
+               "Содержимое не выдаётся. Писать ему можно только по прямой просьбе Мухаммада и после его подтверждения кнопкой.")
+
+
 def tg_ready() -> bool:
     return bool(get_setting("tg_session") and get_setting("tg_api_id") and get_setting("tg_api_hash"))
 
@@ -793,9 +851,13 @@ async def tg_find_contact(query: str) -> dict:
             return
         full = " ".join(filter(None, [u.first_name, u.last_name]))
         hay = norm_name(full + " " + (u.username or ""))
+        blocked = is_read_blocked(u.id, u.username or "", u.first_name or "", u.last_name or "")
+        if blocked:
+            remember_blocked_id(u.id)      # запоминаем ID, чтобы запрет действовал даже при смене имени
         if words and all(w in hay for w in words):
             seen.add(u.id)
             found.append({"contact_id": u.id, "name": full or u.username, "username": u.username,
+                          "read_blocked": blocked,
                           "phone": ("+" + u.phone[-4:].rjust(len(u.phone), "•")) if u.phone else None,
                           "_hash": u.access_hash})
 
@@ -809,13 +871,17 @@ async def tg_find_contact(query: str) -> dict:
             c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
                       (f"peer:{f['contact_id']}", json.dumps({"hash": f["_hash"], "name": f["name"]})))
     return {"contacts": [{k: v for k, v in f.items() if k != "_hash"} for f in found[:8]],
-            "note": "Если найдено несколько — уточни у Мухаммада, кому именно."}
+            "note": ("Если найдено несколько — уточни у Мухаммада, кому именно. "
+                     "read_blocked=true — переписку с этим человеком читать НЕЛЬЗЯ (запрет в коде).")}
 
 
 VOICE_DIR = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "voices")
 
 
 async def tg_read_chat(contact_id: int, limit: int = 100, since: str = "", search: str = "") -> dict:
+    if is_read_blocked(contact_id):                       # проверка 1: по ID, до любых обращений к Telegram
+        log.info("read_chat: отказ (контакт под запретом)")
+        return {"error": NO_READ_MSG, "blocked": True}
     if get_setting("chat_read", "on") != "on":
         return {"error": "Чтение переписки выключено владельцем (/privacy). Скажи Мухаммаду, что его можно включить командой /privacy."}
     client = await get_tg_client()
@@ -825,8 +891,20 @@ async def tg_read_chat(contact_id: int, limit: int = 100, since: str = "", searc
     if not peer_s:
         return {"error": "Сначала найди контакт через find_contact"}
     peer = json.loads(peer_s)
+    if is_read_blocked(contact_id, name=peer.get("name", "")):   # проверка 2: по сохранённому имени
+        remember_blocked_id(contact_id)
+        return {"error": NO_READ_MSG, "blocked": True}
     from telethon.tl.types import InputPeerUser
     ip = InputPeerUser(contact_id, peer["hash"])
+    try:                                                   # проверка 3: актуальные данные контакта из Telegram
+        ent = await client.get_entity(ip)
+    except Exception:
+        return {"error": "Не удалось проверить контакт — чтение отменено из соображений безопасности."}
+    if is_read_blocked(getattr(ent, "id", contact_id), getattr(ent, "username", "") or "",
+                       getattr(ent, "first_name", "") or "", getattr(ent, "last_name", "") or ""):
+        remember_blocked_id(contact_id)
+        log.info("read_chat: отказ (контакт под запретом)")
+        return {"error": NO_READ_MSG, "blocked": True}
     limit = max(1, min(int(limit or 100), 400))
     since_dt = None
     if since:
@@ -890,8 +968,10 @@ async def notify_pending_outbox(bot, chat_id: int):
         kind = r["kind"] or "text"
         title = {"text": "✉️ Сообщение", "tts": "🔊 Голосовое (голос помощницы)", "my_voice": "🎙 Ваше голосовое"}[kind]
         body = r["text"] if kind != "my_voice" else "(Ваша последняя запись)"
+        warn = ("⚠️ Контакт из защищённого списка — проверьте внимательно.\n"
+                if is_read_blocked(r["peer_id"], name=r["peer_name"] or "") else "")
         await bot.send_message(chat_id,
-            f"{title} от Вашего имени\nКому: {r['peer_name']}\nКогда: {when}\n\n{body}",
+            f"{warn}{title} от Вашего имени\nКому: {r['peer_name']}\nКогда: {when}\n\n{body}",
             reply_markup=outbox_keyboard(r["id"]))
         if kind == "my_voice" and r["media_path"] and os.path.exists(r["media_path"]):
             with open(r["media_path"], "rb") as f:
@@ -1049,7 +1129,54 @@ async def cmd_privacy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "/privacy off — запретить боту читать переписку (отправка сообщений останется)\n"
         "/privacy on — разрешить снова\n"
         "/privacy wipe — стереть историю диалога с ботом на сервере\n"
-        "/tglogout — полностью отключить бота от Вашего Telegram")
+        "/tglogout — полностью отключить бота от Вашего Telegram\n"
+        "/nochat — контакты, чью переписку бот не читает никогда\n\n"
+        f"Бот отвечает только одному Telegram ID: {get_owner()} (это Вы){' — закреплён в настройках сервера' if OWNER_ID else ''}")
+
+
+async def cmd_nochat(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Список контактов, чью переписку бот не читает. Добавлять может только владелец; удалять — только через код."""
+    if not is_owner(update):
+        return
+    args = ctx.args or []
+    if len(args) >= 2 and args[0].lower() == "add":
+        try:
+            extra = json.loads(get_setting("noread_rules", "[]") or "[]")
+        except Exception:
+            extra = []
+        val = args[1].strip().lstrip("@")
+        if val and val not in extra:
+            extra.append(val)
+            set_setting("noread_rules", json.dumps(extra, ensure_ascii=False))
+        await update.message.reply_text(f"🔒 Добавлено в запрет на чтение: {val}")
+        return
+    ids, unames, _ = _noread_rules()
+    lines = []
+    client = await get_tg_client()
+    if client:
+        try:
+            from telethon.tl.functions.contacts import GetContactsRequest
+            res = await client(GetContactsRequest(hash=0))
+            users = list(getattr(res, "users", []))
+            async for d in client.iter_dialogs(limit=300):
+                users.append(d.entity)
+            seen = set()
+            for u in users:
+                if getattr(u, "id", None) in seen or not hasattr(u, "first_name"):
+                    continue
+                seen.add(u.id)
+                if is_read_blocked(u.id, u.username or "", u.first_name or "", u.last_name or ""):
+                    remember_blocked_id(u.id)
+                    nm = " ".join(filter(None, [u.first_name, u.last_name])) or "—"
+                    lines.append(f"• {nm} (@{u.username or 'нет username'}, ID {u.id})")
+        except Exception as e:
+            log.exception("nochat")
+            lines.append(f"(не удалось проверить контакты: {e})")
+    await update.message.reply_text(
+        "🔒 Запрет на чтение переписки (действует в коде бота)\n\n"
+        "Правила: " + ", ".join(sorted(unames | {str(i) for i in ids})) + "\n\n"
+        "Под запрет сейчас попадают:\n" + ("\n".join(lines) or "• (никто не найден среди контактов и чатов)") +
+        "\n\nДобавить: /nochat add username_или_ID\nУбрать из списка через бота нельзя — только изменением кода.")
 
 
 async def cmd_devices(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1509,6 +1636,7 @@ def main():
     app.add_handler(CommandHandler("outbox", cmd_outbox))
     app.add_handler(CommandHandler("privacy", cmd_privacy))
     app.add_handler(CommandHandler("devices", cmd_devices))
+    app.add_handler(CommandHandler("nochat", cmd_nochat))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
