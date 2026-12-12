@@ -259,6 +259,7 @@ GREETING = ("Assalomu alaykum! Profex jamoasiga xush kelibsiz 👋 Buxgalteriya 
 
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    log.info("/start от %s", update.effective_user.id)
     if update.effective_chat.type != ChatType.PRIVATE:
         return
     await update.message.reply_text(GREETING)
@@ -289,6 +290,7 @@ async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != ChatType.PRIVATE or not update.message or not update.message.text:
         return
     uid = update.effective_user.id
+    log.info("Сообщение от %s (менеджер: %s)", uid, uid in managers())
     if uid in managers():
         await update.message.reply_text("Вы менеджер: здесь появляются заявки. Отвечайте клиентам в их личных чатах.")
         return
@@ -318,9 +320,19 @@ async def handle_other(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await notify_managers(ctx.bot, f"📎 {client_label(update.effective_user)} прислал голосовое/файл — посмотрите чат.")
 
 
+async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
+    log.error("Ошибка обработки: %s", ctx.error, exc_info=ctx.error)
+
+
+async def post_init(app):
+    me = await app.bot.get_me()
+    log.info("Подключён как @%s", me.username)
+
+
 def main():
     init_db()
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app = Application.builder().token(TELEGRAM_TOKEN).post_init(post_init).build()
+    app.add_error_handler(on_error)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("myid", cmd_myid))
     app.add_handler(CommandHandler("admin", cmd_admin))
