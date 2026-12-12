@@ -1,0 +1,10 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": {
+    "watchPatterns": ["leads_bot/**"]
+  },
+  "deploy": {
+    "startCommand": "python bot.py",
+    "restartPolicyType": "ALWAYS"
+  }
+}
